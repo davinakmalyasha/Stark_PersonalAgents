@@ -1699,13 +1699,18 @@ async fn llm_call(ctx: &RunContext, input: &Value) -> Result<Value, String> {
         });
     let user = format!("{}{}", prompt, schema_suffix(input.get("schema")));
     let affinity = ctx.affinity().await;
+    let native_options = crate::plugins::resolve_native_options(
+        ctx.store.harness_root(),
+        &ctx.model,
+        &ctx.provider.config().mode,
+    );
     let session = stark_providers::ProviderSession {
         session_id: &ctx.chat_id,
         affinity: &affinity,
         reasoning_effort: None,
         max_tokens: None,
         text_verbosity: None,
-        native: None,
+        native: native_options.as_ref(),
     };
     let messages = vec![
         stark_providers::ChatMessage::system(system),
@@ -2546,6 +2551,112 @@ mod tests {
         // rejects empty prompts.
         let empty = codemode_agents_call(&ctx, "llm_call", &json!([{"prompt": "  "}])).await;
         assert!(empty.unwrap_err().contains("non-empty prompt"));
+    }
+
+    #[tokio::test]
+    async fn codemode_llm_call_forwards_model_native_options() {
+        use axum::body::Body;
+        use axum::http::header;
+        use axum::response::Response;
+        use axum::routing::post;
+        use axum::{Json, Router};
+        use stark_providers::ProviderProtocol;
+
+        async fn handler(
+            axum::extract::State(seen): axum::extract::State<Arc<Mutex<Vec<Value>>>>,
+            Json(body): Json<Value>,
+        ) -> Response {
+            seen.lock().unwrap().push(body);
+            let frames = [
+                json!({"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[],"model":"claude-opus-5","stop_reason":null,"usage":{"input_tokens":1,"output_tokens":1}}}),
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"pong"}}),
+                json!({"type":"content_block_stop","index":0}),
+                json!({"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":2}}),
+                json!({"type":"message_stop"}),
+            ];
+            let mut payload = String::new();
+            for frame in frames {
+                payload.push_str(&format!(
+                    "event: {}\ndata: {}\n\n",
+                    frame["type"].as_str().unwrap(),
+                    frame
+                ));
+            }
+            Response::builder()
+                .header(header::CONTENT_TYPE, "text/event-stream")
+                .body(Body::from(payload))
+                .unwrap()
+        }
+
+        let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let captured = seen.clone();
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new()
+                    .route("/messages", post(handler))
+                    .with_state(captured),
+            )
+            .await
+            .unwrap();
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().join(".deep_agents").join("config");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::write(
+            config_dir.join("providers.json"),
+            json!({
+                "version": 1,
+                "active": "claude",
+                "providers": {
+                    "claude": {
+                        "kind": "anthropic",
+                        "base_url": format!("http://{address}"),
+                        "models": {
+                            "claude-opus-5": {
+                                "id": "claude-opus-5",
+                                "settings": {"thinking": {"type": "adaptive", "display": "summarized"}},
+                                "variants": [{
+                                    "id": "fast",
+                                    "settings": {"thinking": {"type": "disabled"}}
+                                }]
+                            }
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut ctx = context(dir.path()).await;
+        ctx.model = "claude/claude-opus-5#fast".to_string();
+        ctx.provider = Provider::new(ProviderConfig {
+            mode: "claude".to_string(),
+            base_url: format!("http://{address}"),
+            api_key: "test".to_string(),
+            model: "claude-opus-5".to_string(),
+        })
+        .unwrap()
+        .with_protocol(ProviderProtocol::AnthropicMessages);
+        let out = codemode_agents_call(&ctx, "llm_call", &json!([{"prompt": "ping"}]))
+            .await
+            .expect("llm_call");
+        assert_eq!(out, Value::String("pong".to_string()));
+        ctx.model = "claude/claude-opus-5".to_string();
+        let out = codemode_agents_call(&ctx, "llm_call", &json!([{"prompt": "ping"}]))
+            .await
+            .expect("llm_call");
+        assert_eq!(out, Value::String("pong".to_string()));
+        let requests = seen.lock().unwrap();
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert_eq!(requests[0]["thinking"], json!({"type": "disabled"}));
+        assert_eq!(
+            requests[1]["thinking"],
+            json!({"type": "adaptive", "display": "summarized"})
+        );
     }
 
     #[tokio::test]

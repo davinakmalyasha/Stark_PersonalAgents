@@ -10573,6 +10573,13 @@ async fn session_generate_handler(
         }
     };
 
+    let native_options = stark_core::plugins::resolve_native_options_for(
+        &state.harness_root,
+        &provider_id,
+        &model_id,
+        variant.as_deref(),
+    );
+
     // Settled history (upstream `SessionHistory.preview` with the
     // model boundary): Stark entries carry no completion marker,
     // so a trailing assistant with unresolved calls (or no content
@@ -10673,7 +10680,7 @@ async fn session_generate_handler(
         reasoning_effort: None,
         max_tokens: None,
         text_verbosity: None,
-        native: None,
+        native: native_options.as_ref(),
     };
     let completion = match provider
         .complete_text_for_session(&messages, 0.0, session)

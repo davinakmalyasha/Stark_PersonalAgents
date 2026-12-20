@@ -252,8 +252,10 @@ thinking for Claude 4.6+ effort models, explicit budgeted thinking for Claude
 3.7/4.x models and native `thinking` options with budget fitting to half
 `max_tokens`, block-binding defaults for Claude 5.1+, and `output_config`
 effort; default `max_tokens` 32000). Model and selected-variant `settings`
-from `providers.json` resolve to each request's `native` provider options;
-Anthropic decodes its typed options (`thinking`, `effort`, `output_config`,
+from `providers.json` resolve to each request's `native` provider options
+across the main run loop, title generation, compaction summaries, generate
+helpers, Code Mode `llm()`, warming pings, group planning, and session
+summarize; Anthropic decodes its typed options (`thinking`, `effort`, `output_config`,
 `contextManagement`, cache/metadata/container/service-tier/speed/geo) and
 passes unknown native keys through at the top level as upstream `withNative`
 does. Its stream parser maps

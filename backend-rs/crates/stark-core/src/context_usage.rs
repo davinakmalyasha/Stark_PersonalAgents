@@ -1327,6 +1327,7 @@ fn window_json(prepared: &Prepared, model_limit_context: usize) -> Value {
             },
             cache_ttl: None,
             native: false,
+            native_options: None,
         };
         let ceiling = compaction::calculate_ceiling(&model.limit, &compaction::settings().buffer);
         if ceiling.is_finite() {

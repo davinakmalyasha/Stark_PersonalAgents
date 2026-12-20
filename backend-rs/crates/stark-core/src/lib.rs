@@ -824,6 +824,11 @@ async fn title_attempt(
     workspace_id: &str,
     workspace_path: &Path,
 ) -> Option<String> {
+    let native_options = crate::plugins::resolve_native_options(
+        store.harness_root(),
+        model,
+        &provider.config().mode,
+    );
     let mut stream = match provider
         .stream_chat_for_session(
             messages,
@@ -835,7 +840,7 @@ async fn title_attempt(
                 reasoning_effort: None,
                 max_tokens: None,
                 text_verbosity: None,
-                native: None,
+                native: native_options.as_ref(),
             },
         )
         .await
@@ -2262,7 +2267,7 @@ fn compaction_model_for(ctx: &RunContext) -> compaction::CompactionModel {
             parts
         }
     };
-    let cache_ttl = crate::plugins::resolve_model_info(ctx.store.harness_root(), &lookup).cache_ttl;
+    let info = crate::plugins::resolve_model_info(ctx.store.harness_root(), &lookup);
     compaction::CompactionModel {
         limit: compaction::ModelLimit {
             context: stark_providers::context_window(&ref_id).unwrap_or(0),
@@ -2272,7 +2277,8 @@ fn compaction_model_for(ctx: &RunContext) -> compaction::CompactionModel {
         ref_id,
         provider_id,
         variant,
-        cache_ttl,
+        cache_ttl: info.cache_ttl,
+        native_options: info.native_options,
         native: false,
     }
 }
@@ -8751,6 +8757,135 @@ return await tools.read({ file_path: "a.txt" })"#;
             .nth(1)
             .expect("second step.ended");
         assert_eq!(stop_ended.data["finish"], "stop");
+    }
+
+    #[tokio::test]
+    async fn title_generation_forwards_model_native_options() {
+        use axum::body::Body;
+        use axum::http::header;
+        use axum::response::Response;
+        use axum::routing::post;
+        use axum::{Json, Router};
+        use stark_providers::ProviderProtocol;
+
+        async fn handler(
+            axum::extract::State(seen): axum::extract::State<Arc<Mutex<Vec<Value>>>>,
+            Json(body): Json<Value>,
+        ) -> Response {
+            seen.lock().unwrap().push(body);
+            let frames = [
+                json!({"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[],"model":"claude-opus-5","stop_reason":null,"usage":{"input_tokens":1,"output_tokens":1}}}),
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Title Name"}}),
+                json!({"type":"content_block_stop","index":0}),
+                json!({"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":2}}),
+                json!({"type":"message_stop"}),
+            ];
+            let mut payload = String::new();
+            for frame in frames {
+                payload.push_str(&format!(
+                    "event: {}\ndata: {}\n\n",
+                    frame["type"].as_str().unwrap(),
+                    frame
+                ));
+            }
+            Response::builder()
+                .header(header::CONTENT_TYPE, "text/event-stream")
+                .body(Body::from(payload))
+                .unwrap()
+        }
+
+        let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let captured = seen.clone();
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new()
+                    .route("/messages", post(handler))
+                    .with_state(captured),
+            )
+            .await
+            .unwrap();
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().join(".deep_agents").join("config");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::write(
+            config_dir.join("providers.json"),
+            json!({
+                "version": 1,
+                "active": "claude",
+                "providers": {
+                    "claude": {
+                        "kind": "anthropic",
+                        "base_url": format!("http://{address}"),
+                        "models": {
+                            "claude-opus-5": {
+                                "id": "claude-opus-5",
+                                "settings": {"thinking": {"type": "adaptive", "display": "summarized"}},
+                                "variants": [{
+                                    "id": "fast",
+                                    "settings": {"thinking": {"type": "disabled"}}
+                                }]
+                            }
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let store = ChatStore::open(dir.path()).await.unwrap();
+        let chat = store
+            .create_chat(
+                "ws-harness",
+                dir.path().to_string_lossy().as_ref(),
+                "Chat",
+                "claude/claude-opus-5#fast",
+            )
+            .await
+            .unwrap();
+        let chat_id = chat["id"].as_str().unwrap().to_string();
+        let provider = Provider::new(ProviderConfig {
+            mode: "claude".to_string(),
+            base_url: format!("http://{address}"),
+            api_key: "test".to_string(),
+            model: "claude-opus-5".to_string(),
+        })
+        .unwrap()
+        .with_protocol(ProviderProtocol::AnthropicMessages);
+        let messages = vec![ChatMessage::system("title"), ChatMessage::user("hello")];
+        let first = title_attempt(
+            &store,
+            &provider,
+            &chat_id,
+            &messages,
+            "claude/claude-opus-5#fast",
+            "ws-harness",
+            dir.path(),
+        )
+        .await;
+        assert_eq!(first.as_deref(), Some("Title Name"));
+        let second = title_attempt(
+            &store,
+            &provider,
+            &chat_id,
+            &messages,
+            "claude/claude-opus-5",
+            "ws-harness",
+            dir.path(),
+        )
+        .await;
+        assert_eq!(second.as_deref(), Some("Title Name"));
+        let requests = seen.lock().unwrap();
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert_eq!(requests[0]["thinking"], json!({"type": "disabled"}));
+        assert_eq!(
+            requests[1]["thinking"],
+            json!({"type": "adaptive", "display": "summarized"})
+        );
     }
 
     #[tokio::test]

@@ -147,13 +147,19 @@ pub(crate) async fn run_group_planner(state: ServerState, groups: GroupStore, pr
     };
     let prompt = group_plan_prompt(&detail);
     let session_key = format!("group-plan-{}", project_id.replace([':', '/', '\\'], "-"));
+    let native_options = stark_core::plugins::resolve_native_options_for(
+        &state.harness_root,
+        &agent.provider,
+        &agent.model,
+        None,
+    );
     let session = ProviderSession {
         session_id: &session_key,
         affinity: &session_key,
         reasoning_effort: agent.thinking.as_deref(),
         max_tokens: None,
         text_verbosity: None,
-        native: None,
+        native: native_options.as_ref(),
     };
     let messages = vec![
         ChatMessage::system(

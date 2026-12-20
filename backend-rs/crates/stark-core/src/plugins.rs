@@ -216,6 +216,47 @@ pub fn resolve_model_info(harness_root: &Path, parts: &ModelRefParts) -> ModelIn
     }
 }
 
+/// Resolve model info for a `provider/model#variant` or bare model id,
+/// falling back to the session provider when the model string is bare.
+pub fn resolve_model_info_for(
+    harness_root: &Path,
+    model: &str,
+    fallback_provider: &str,
+) -> ModelInfoLite {
+    let mut parts = parse_model_ref(model);
+    if parts.provider_id.is_empty() && !fallback_provider.trim().is_empty() {
+        parts.provider_id = fallback_provider.trim().to_string();
+    }
+    resolve_model_info(harness_root, &parts)
+}
+
+/// Resolved upstream `native` provider options for a model string.
+pub fn resolve_native_options(
+    harness_root: &Path,
+    model: &str,
+    fallback_provider: &str,
+) -> Option<Value> {
+    resolve_model_info_for(harness_root, model, fallback_provider).native_options
+}
+
+/// Resolved upstream `native` provider options for separate provider/model ids.
+pub fn resolve_native_options_for(
+    harness_root: &Path,
+    provider_id: &str,
+    model_id: &str,
+    variant: Option<&str>,
+) -> Option<Value> {
+    resolve_model_info(
+        harness_root,
+        &ModelRefParts {
+            provider_id: provider_id.to_string(),
+            id: model_id.to_string(),
+            variant: variant.map(str::to_string),
+        },
+    )
+    .native_options
+}
+
 // ---------------------------------------------------------------------------
 // Optimize plugin (opencode.prompt.openai/anthropic/arcee/meta)
 
@@ -2011,8 +2052,11 @@ pub async fn warming_on_request(ctx: &RunContext, last_user_text: Option<&str>) 
     if ctx.depth > 0 {
         return; // upstream skips subagent (parented) sessions
     }
-    let parts = parse_model_ref(&ctx.model);
-    let info = resolve_model_info(ctx.store.harness_root(), &parts);
+    let info = resolve_model_info_for(
+        ctx.store.harness_root(),
+        &ctx.model,
+        &ctx.provider.config().mode,
+    );
     let global = warming_global(ctx.store.harness_root(), &ctx.workspace);
     let WarmingDecision::Warm {
         prompt,
@@ -2038,6 +2082,7 @@ pub async fn warming_on_request(ctx: &RunContext, last_user_text: Option<&str>) 
     let affinity = ctx.affinity().await;
     let thinking = ctx.thinking().map(str::to_string);
     let verbosity = verbosity_for(&info).map(str::to_string);
+    let native_options = info.native_options;
     let handle = tokio::spawn(async move {
         let start = std::time::Instant::now();
         let expires = start + Duration::from_millis(duration_ms.max(0) as u64);
@@ -2061,7 +2106,7 @@ pub async fn warming_on_request(ctx: &RunContext, last_user_text: Option<&str>) 
                 reasoning_effort: thinking.as_deref(),
                 max_tokens: None,
                 text_verbosity: verbosity.as_deref(),
-                native: None,
+                native: native_options.as_ref(),
             };
             let messages = vec![ChatMessage::user(prompt.clone())];
             if provider
@@ -2755,6 +2800,22 @@ mod tests {
         );
         assert_eq!(
             info.native_options,
+            Some(json!({
+                "thinking": {"type": "enabled", "display": "summarized", "budgetTokens": 2048},
+                "effort": "low",
+                "textVerbosity": "high"
+            }))
+        );
+        assert_eq!(
+            resolve_native_options(dir.path(), "claude-sonnet-4-5#fast", "anthropic"),
+            Some(json!({
+                "thinking": {"type": "enabled", "display": "summarized", "budgetTokens": 2048},
+                "effort": "low",
+                "textVerbosity": "high"
+            }))
+        );
+        assert_eq!(
+            resolve_native_options_for(dir.path(), "anthropic", "claude-sonnet-4-5", Some("fast"),),
             Some(json!({
                 "thinking": {"type": "enabled", "display": "summarized", "budgetTokens": 2048},
                 "effort": "low",

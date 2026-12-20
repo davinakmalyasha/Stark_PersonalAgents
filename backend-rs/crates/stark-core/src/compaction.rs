@@ -276,6 +276,8 @@ pub struct CompactionModel {
     pub limit: ModelLimit,
     pub cache_ttl: Option<String>,
     pub native: bool,
+    /// Resolved upstream model/variant `native` provider options.
+    pub native_options: Option<Value>,
 }
 
 impl CompactionModel {
@@ -960,6 +962,7 @@ async fn stream_summary(
     session_id: &str,
     affinity: &str,
     text_verbosity: Option<&str>,
+    native_options: Option<&Value>,
     spend: &mut Tokens,
     sink: &Option<Arc<Mutex<Vec<Tokens>>>>,
 ) -> Result<String, SendError> {
@@ -974,7 +977,7 @@ async fn stream_summary(
         reasoning_effort: None,
         max_tokens,
         text_verbosity,
-        native: None,
+        native: native_options,
     };
     let mut stream = match effective
         .stream_chat_for_session(messages, tools, 0.0, session)
@@ -1350,6 +1353,7 @@ async fn send_prompted(
         session_id,
         affinity,
         loaded.text_verbosity.as_deref(),
+        loaded.model.native_options.as_ref(),
         spend,
         sink,
     )
@@ -1379,6 +1383,7 @@ async fn send_prompted(
         session_id,
         affinity,
         loaded.text_verbosity.as_deref(),
+        loaded.model.native_options.as_ref(),
         spend,
         sink,
     )
@@ -2526,6 +2531,7 @@ mod tests {
                 },
                 cache_ttl: None,
                 native: false,
+                native_options: None,
             },
             agent_id: "developer".to_string(),
         }
@@ -2868,6 +2874,7 @@ mod tests {
                 },
                 cache_ttl: cache_ttl.map(str::to_string),
                 native: false,
+                native_options: None,
             },
             agent_id: "developer".to_string(),
         }
@@ -2918,6 +2925,122 @@ mod tests {
         let seen: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
         let provider = summary_provider(seen.clone()).await;
         (dir, store, session_id, loaded, seen, provider)
+    }
+
+    #[tokio::test]
+    async fn summary_request_forwards_model_native_options() {
+        use axum::body::Body;
+        use axum::http::header;
+        use axum::response::Response;
+        use axum::routing::post;
+        use axum::{Json, Router};
+        use stark_providers::{ProviderConfig, ProviderProtocol};
+
+        async fn handler(
+            axum::extract::State(seen): axum::extract::State<Arc<Mutex<Vec<Value>>>>,
+            Json(body): Json<Value>,
+        ) -> Response {
+            seen.lock().unwrap().push(body);
+            let frames = [
+                json!({"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[],"model":"claude-opus-5","stop_reason":null,"usage":{"input_tokens":1,"output_tokens":1}}}),
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"## Objective\n- test summary"}}),
+                json!({"type":"content_block_stop","index":0}),
+                json!({"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":2}}),
+                json!({"type":"message_stop"}),
+            ];
+            let mut payload = String::new();
+            for frame in frames {
+                payload.push_str(&format!(
+                    "event: {}\ndata: {}\n\n",
+                    frame["type"].as_str().unwrap(),
+                    frame
+                ));
+            }
+            Response::builder()
+                .header(header::CONTENT_TYPE, "text/event-stream")
+                .body(Body::from(payload))
+                .unwrap()
+        }
+
+        let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let captured = seen.clone();
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new()
+                    .route("/messages", post(handler))
+                    .with_state(captured),
+            )
+            .await
+            .unwrap();
+        });
+
+        let loaded = Loaded {
+            entries: Vec::new(),
+            initial: Vec::new(),
+            text_verbosity: None,
+            system_base: "sys".to_string(),
+            tool_specs: Vec::new(),
+            model: CompactionModel {
+                ref_id: "claude-opus-5".to_string(),
+                provider_id: "claude".to_string(),
+                variant: None,
+                limit: ModelLimit {
+                    context: 200_000,
+                    input: 0,
+                    output: 0,
+                },
+                cache_ttl: None,
+                native: false,
+                native_options: Some(json!({
+                    "thinking": {"type": "enabled", "budget_tokens": 2048}
+                })),
+            },
+            agent_id: "developer".to_string(),
+        };
+        let base = Prepared {
+            tagged: vec![
+                (None, ChatMessage::system("sys")),
+                (None, ChatMessage::user("hi")),
+            ],
+            tools: Vec::new(),
+            max_tokens: Some(10_000.0),
+        };
+        let provider = Provider::new(ProviderConfig {
+            mode: "claude".to_string(),
+            base_url: format!("http://{address}"),
+            api_key: "test".to_string(),
+            model: "claude-opus-5".to_string(),
+        })
+        .unwrap()
+        .with_protocol(ProviderProtocol::AnthropicMessages);
+        let cancel = CancellationToken::new();
+        let mut spend = Tokens::default();
+        let reply = send_prompted(
+            &provider,
+            &cancel,
+            &base,
+            &loaded,
+            "Summarize",
+            None,
+            "session",
+            "affinity",
+            None,
+            &mut spend,
+            &None,
+        )
+        .await
+        .unwrap();
+        assert!(reply.contains("## Objective"), "{reply}");
+        let requests = seen.lock().unwrap();
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert_eq!(
+            requests[0]["thinking"],
+            json!({"type": "enabled", "budget_tokens": 2048})
+        );
     }
 
     #[tokio::test]

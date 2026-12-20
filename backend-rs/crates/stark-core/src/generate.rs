@@ -143,14 +143,27 @@ pub struct ResolvedModel {
     pub provider_id: String,
     pub model_key: String,
     pub canonical_id: String,
+    pub variant: Option<String>,
 }
 
-fn parse_ref(reference: &str) -> (Option<String>, String) {
-    let main = reference.split('#').next().unwrap_or(reference);
+fn parse_ref(reference: &str) -> (Option<String>, String, Option<String>) {
+    let (main, variant) = match reference.split_once('#') {
+        Some((main, variant)) if !variant.is_empty() => (main, Some(variant.to_string())),
+        _ => (reference, None),
+    };
     match main.split_once('/') {
-        Some((provider, model)) => (Some(provider.to_string()), model.to_string()),
-        None => (None, main.to_string()),
+        Some((provider, model)) => (Some(provider.to_string()), model.to_string(), variant),
+        None => (None, main.to_string(), variant),
     }
+}
+
+fn resolved_native_options(harness_root: &Path, resolved: &ResolvedModel) -> Option<Value> {
+    crate::plugins::resolve_native_options_for(
+        harness_root,
+        &resolved.provider_id,
+        &resolved.canonical_id,
+        resolved.variant.as_deref(),
+    )
 }
 
 fn find_model<'a>(
@@ -170,6 +183,7 @@ fn check_kind(
     model_key: &str,
     model: &ModelSpec,
     kind: &str,
+    variant: Option<&str>,
 ) -> Result<ResolvedModel, GenerateError> {
     if model.model_kind() != kind {
         return Err(GenerateError::Unsupported {
@@ -187,6 +201,7 @@ fn check_kind(
         provider_id: provider_id.to_string(),
         model_key: model_key.to_string(),
         canonical_id: model.id.clone(),
+        variant: variant.map(str::to_string),
     })
 }
 
@@ -195,11 +210,11 @@ fn resolve_explicit(
     reference: &str,
     kind: &str,
 ) -> Result<ResolvedModel, GenerateError> {
-    let (provider_part, model_part) = parse_ref(reference);
+    let (provider_part, model_part, variant) = parse_ref(reference);
     let search = |provider_id: &str| find_model(providers, provider_id, &model_part);
     if let Some(provider_id) = &provider_part {
         return match search(provider_id) {
-            Some((key, model)) => check_kind(provider_id, key, model, kind),
+            Some((key, model)) => check_kind(provider_id, key, model, kind, variant.as_deref()),
             None => Err(GenerateError::ModelNotFound {
                 provider_id: provider_id.clone(),
                 model_id: model_part.clone(),
@@ -209,7 +224,7 @@ fn resolve_explicit(
     }
     for provider_id in providers.providers.keys() {
         if let Some((key, model)) = search(provider_id) {
-            return check_kind(provider_id, key, model, kind);
+            return check_kind(provider_id, key, model, kind, variant.as_deref());
         }
     }
     Err(GenerateError::ModelNotFound {
@@ -232,6 +247,7 @@ fn first_of_kind(
             provider_id: provider_id.to_string(),
             model_key: key.clone(),
             canonical_id: model.id.clone(),
+            variant: None,
         })
 }
 
@@ -739,13 +755,14 @@ pub async fn decisions(
         + &serde_json::to_string(&schema_description).unwrap_or_default();
     let user = format!("Input:\n{evidence}");
     let affinity = session_model.unwrap_or("generate").to_string();
+    let native_options = resolved_native_options(harness_root, &resolved);
     let session = ProviderSession {
         session_id: "generate",
         affinity: &affinity,
         reasoning_effort: None,
         max_tokens: None,
         text_verbosity: None,
-        native: None,
+        native: native_options.as_ref(),
     };
     let completion = provider
         .complete_text_for_session(
@@ -936,13 +953,14 @@ pub async fn text(
     )?;
     let provider = build_provider(harness_root, &resolved)?;
     let affinity = session_model.unwrap_or("generate").to_string();
+    let native_options = resolved_native_options(harness_root, &resolved);
     let session = ProviderSession {
         session_id: "generate",
         affinity: &affinity,
         reasoning_effort: None,
         max_tokens: None,
         text_verbosity: None,
-        native: None,
+        native: native_options.as_ref(),
     };
     let completion = provider
         .complete_text_for_session(&[ChatMessage::user(prompt.to_string())], 0.0, session)
@@ -1530,6 +1548,152 @@ mod tests {
         assert!(
             matches!(unavailable, GenerateError::Unavailable { .. }),
             "{unavailable:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn generate_text_and_decisions_forward_model_native_options() {
+        use axum::body::Body;
+        use axum::http::header;
+        use axum::response::Response;
+        use axum::routing::post;
+        use axum::{Json, Router};
+        use std::sync::{Arc, Mutex};
+
+        async fn handler(
+            axum::extract::State(seen): axum::extract::State<Arc<Mutex<Vec<Value>>>>,
+            Json(body): Json<Value>,
+        ) -> Response {
+            seen.lock().unwrap().push(body);
+            let text =
+                r#"{"answers":[{"name":"q","answer":{"type":"predicate","probability":0.5}}]}"#;
+            let frames = [
+                json!({"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[],"model":"claude-opus-5","stop_reason":null,"usage":{"input_tokens":1,"output_tokens":1}}}),
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":text}}),
+                json!({"type":"content_block_stop","index":0}),
+                json!({"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":2}}),
+                json!({"type":"message_stop"}),
+            ];
+            let mut payload = String::new();
+            for frame in frames {
+                payload.push_str(&format!(
+                    "event: {}\ndata: {}\n\n",
+                    frame["type"].as_str().unwrap(),
+                    frame
+                ));
+            }
+            Response::builder()
+                .header(header::CONTENT_TYPE, "text/event-stream")
+                .body(Body::from(payload))
+                .unwrap()
+        }
+
+        let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let captured = seen.clone();
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new()
+                    .route("/messages", post(handler))
+                    .with_state(captured),
+            )
+            .await
+            .unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().join(".deep_agents").join("config");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::write(
+            config_dir.join("providers.json"),
+            json!({
+                "version": 1,
+                "active": "claude",
+                "providers": {
+                    "claude": {
+                        "kind": "anthropic",
+                        "label": "Claude",
+                        "base_url": format!("http://{address}"),
+                        "key_env": "STARK_TEST_GENERATE_KEY",
+                        "default_model": "claude-opus-5",
+                        "models": {
+                            "claude-opus-5": {
+                                "id": "claude-opus-5",
+                                "settings": {"thinking": {"type": "adaptive", "display": "summarized"}},
+                                "variants": [{
+                                    "id": "fast",
+                                    "settings": {"thinking": {"type": "disabled"}}
+                                }]
+                            }
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let secrets = dir.path().join(".deep_agents").join("secrets");
+        std::fs::create_dir_all(&secrets).unwrap();
+        std::fs::write(
+            secrets.join("provider_keys.json"),
+            json!({
+                "version": 1,
+                "providers": {
+                    "claude": {
+                        "active": "test",
+                        "keys": [{"id": "test", "label": "Test", "secret": "test-key", "created_ms": 0}]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let resolved = resolve_generate_model(
+            dir.path(),
+            None,
+            "chat",
+            Some("claude/claude-opus-5#fast"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(resolved.variant.as_deref(), Some("fast"));
+        let reply = text(
+            dir.path(),
+            None,
+            Some("claude/claude-opus-5#fast"),
+            None,
+            "hello",
+        )
+        .await
+        .unwrap();
+        assert!(reply.contains("predicate"), "{reply}");
+        let answers = decisions(
+            dir.path(),
+            None,
+            Some("claude/claude-opus-5"),
+            None,
+            &[json!({"type": "text", "text": "evidence"})],
+            &[json!({"name": "q", "type": "predicate"})],
+        )
+        .await
+        .unwrap();
+        assert_eq!(answers["answers"][0]["name"], json!("q"));
+
+        let requests = seen.lock().unwrap();
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert_eq!(requests[0]["thinking"], json!({"type": "disabled"}));
+        assert!(
+            requests[0].get("output_config").is_none(),
+            "{}",
+            requests[0]
+        );
+        assert_eq!(
+            requests[1]["thinking"],
+            json!({"type": "adaptive", "display": "summarized"})
         );
     }
 

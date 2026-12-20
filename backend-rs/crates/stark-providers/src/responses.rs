@@ -164,6 +164,7 @@ fn invalid_request(message: impl Into<String>) -> ProviderError {
         status: 400,
         body: message.into(),
         retry_after: None,
+        retryable: None,
     }
 }
 
@@ -408,6 +409,7 @@ pub(crate) fn build_body(input: &RequestBody<'_>) -> Result<Value, ProviderError
             status: 400,
             body: message,
             retry_after: None,
+            retryable: None,
         }
     })?;
     let options = parse_native_options(input.native, input.customs)?;
@@ -1204,6 +1206,7 @@ pub(crate) fn compact_endpoint_body(mut body: Value) -> Result<Value, ProviderEr
             status: 400,
             body: "OpenAI Responses request body must be an object".to_string(),
             retry_after: None,
+            retryable: None,
         })?;
     let allowed = [
         "model",
@@ -1234,6 +1237,7 @@ pub(crate) fn compact_trigger_body(mut body: Value) -> Result<Value, ProviderErr
             status: 400,
             body: "OpenAI Responses request body must be an object".to_string(),
             retry_after: None,
+            retryable: None,
         })?;
     if let Some(input) = object.get_mut("input").and_then(Value::as_array_mut) {
         input.push(json!({"type": "compaction_trigger"}));
@@ -1242,6 +1246,7 @@ pub(crate) fn compact_trigger_body(mut body: Value) -> Result<Value, ProviderErr
             status: 400,
             body: "OpenAI Responses checkpoint request requires an input array".to_string(),
             retry_after: None,
+            retryable: None,
         });
     }
     Ok(body)

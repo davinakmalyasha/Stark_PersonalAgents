@@ -50,6 +50,7 @@ fn invalid_request(message: impl Into<String>) -> ProviderError {
         status: 400,
         body: message.into(),
         retry_after: None,
+        retryable: None,
     }
 }
 
@@ -370,6 +371,7 @@ fn chain_error(message: impl Into<String>) -> ProviderError {
         status: 401,
         body: format!("AWS default credential chain failed: {}", message.into()),
         retry_after: None,
+        retryable: None,
     }
 }
 
@@ -1129,6 +1131,7 @@ fn prepare_request_auth(
             status: 400,
             body: "Amazon Bedrock SigV4 auth does not accept apiKey".to_string(),
             retry_after: None,
+            retryable: None,
         });
     }
     let token = if options.mode == Some(AuthMode::SigV4) {
@@ -1146,6 +1149,7 @@ fn prepare_request_auth(
             status: 400,
             body: "Amazon Bedrock bearer auth requires apiKey".to_string(),
             retry_after: None,
+            retryable: None,
         });
     }
     let region = resolve_region(&options);
@@ -3003,6 +3007,7 @@ impl BedrockStreamParser {
                 status,
                 body: message,
                 retry_after: None,
+                retryable: None,
             },
             None => ProviderError::Stream {
                 message,

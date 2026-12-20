@@ -1119,6 +1119,7 @@ pub(crate) fn parse_tool_choice(value: &Value) -> Result<ToolChoice, ProviderErr
         status: 400,
         body: message,
         retry_after: None,
+        retryable: None,
     };
     let parse_mode = |mode: &str, disable: Option<bool>| match mode {
         "auto" => Ok(ToolChoice::Auto {
@@ -1291,6 +1292,9 @@ pub enum ProviderError {
         body: String,
         /// Server retry advice captured when the response arrived.
         retry_after: Option<RetryAfter>,
+        /// Provider `x-should-retry` answer for a failed response
+        /// (upstream `retryHint`); overrides the status default.
+        retryable: Option<bool>,
     },
     #[error("{0}")]
     UsageLimit(String),
@@ -1344,9 +1348,12 @@ impl ProviderError {
             | Self::Stream { .. }
             | Self::ContentFilter(_) => true,
             Self::InvalidOutput { .. } => false,
-            Self::HttpStatus { status, .. } => {
-                matches!(status, 408 | 425 | 429 | 500 | 502 | 503 | 504 | 529)
-            }
+            Self::HttpStatus {
+                status, retryable, ..
+            } => retryable.unwrap_or(matches!(
+                status,
+                408 | 425 | 429 | 500 | 502 | 503 | 504 | 529
+            )),
         }
     }
 
@@ -1442,6 +1449,20 @@ pub fn backoff_delay(attempt: u64) -> std::time::Duration {
 /// cannot restart the clock and no clamp shortens the server's ask.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RetryAfter(std::time::Instant);
+
+/// Provider `x-should-retry` answer for a failed response (upstream
+/// `retryHint`): only meaningful on HTTP failures, not after a success.
+fn retry_hint_from_headers(headers: &reqwest::header::HeaderMap) -> Option<bool> {
+    match headers
+        .get("x-should-retry")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+    {
+        Some("true") => Some(true),
+        Some("false") => Some(false),
+        _ => None,
+    }
+}
 
 impl RetryAfter {
     /// Captures an interval measured from receipt of the server's advice.
@@ -2287,6 +2308,7 @@ fn openai_chat_invalid_request(message: impl Into<String>) -> ProviderError {
         status: 400,
         body: message.into(),
         retry_after: None,
+        retryable: None,
     }
 }
 
@@ -2874,6 +2896,7 @@ fn apply_openai_chat_options(
             status: 400,
             body: message,
             retry_after: None,
+            retryable: None,
         }
     })?;
 
@@ -3035,6 +3058,7 @@ impl Provider {
                 status,
                 body: format!("HTTP {status}: {}", gateway_message(&body)),
                 retry_after: None,
+                retryable: None,
             });
         }
         let value: Value = response.json().await?;
@@ -3165,6 +3189,7 @@ impl Provider {
                 status,
                 body: body_text.chars().take(2000).collect(),
                 retry_after: None,
+                retryable: None,
             });
         }
         serde_json::from_str(&body_text)
@@ -3360,6 +3385,7 @@ impl Provider {
                 status,
                 body: body_text.chars().take(2000).collect(),
                 retry_after: None,
+                retryable: None,
             });
         }
         Ok(response
@@ -3424,6 +3450,7 @@ impl Provider {
                     self.protocol.as_str()
                 ),
                 retry_after: None,
+                retryable: None,
             });
         }
         if !self.config.has_key() {
@@ -3468,6 +3495,7 @@ impl Provider {
                     self.protocol.as_str()
                 ),
                 retry_after: None,
+                retryable: None,
             });
         }
         if !self.config.has_key() {
@@ -4145,6 +4173,7 @@ async fn send_provider_request(
             return Ok(response);
         }
         let status = response.status().as_u16();
+        let retry_hint = retry_hint_from_headers(response.headers());
         let retry_after = RetryAfter::from_headers(response.headers());
         let body_text = response.text().await.unwrap_or_default();
         if status == 429 && is_usage_limit_body(&body_text) {
@@ -4154,8 +4183,8 @@ async fn send_provider_request(
                 retry_after,
             )));
         }
-        if matches!(status, 429 | 500 | 502 | 503 | 504 | 529 | 408 | 425) && attempt < max_attempts
-        {
+        let default_retryable = matches!(status, 429 | 500 | 502 | 503 | 504 | 529 | 408 | 425);
+        if retry_hint.unwrap_or(default_retryable) && attempt < max_attempts {
             attempt += 1;
             let delay = retry_after
                 .map(RetryAfter::remaining)
@@ -4192,12 +4221,14 @@ async fn send_provider_request(
                 status,
                 body: credit_error(&body_text, affordable),
                 retry_after: None,
+                retryable: retry_hint,
             });
         }
         return Err(ProviderError::HttpStatus {
             status,
             body: friendly_status(status, &body_text, (attempt + 1) as usize, retry_after),
             retry_after,
+            retryable: retry_hint,
         });
     }
 }
@@ -4827,11 +4858,13 @@ mod tests {
                 status: 429,
                 body: "rate limited".to_string(),
                 retry_after: None,
+                retryable: None,
             },
             ProviderError::HttpStatus {
                 status: 503,
                 body: "unavailable".to_string(),
                 retry_after: None,
+                retryable: None,
             },
         ];
         for error in retryable {
@@ -4845,21 +4878,114 @@ mod tests {
                 status: 401,
                 body: "auth".to_string(),
                 retry_after: None,
+                retryable: None,
             },
             ProviderError::HttpStatus {
                 status: 400,
                 body: "bad".to_string(),
                 retry_after: None,
+                retryable: None,
             },
             ProviderError::HttpStatus {
                 status: 402,
                 body: "credits".to_string(),
                 retry_after: None,
+                retryable: None,
             },
         ];
         for error in terminal {
             assert!(!error.is_retryable(), "{error:?}");
             assert!(error.retry_delay(1).is_none());
+        }
+        let hinted_retry = ProviderError::HttpStatus {
+            status: 400,
+            body: "retry".to_string(),
+            retry_after: None,
+            retryable: Some(true),
+        };
+        assert!(hinted_retry.is_retryable());
+        assert!(hinted_retry.retry_delay(1).is_some());
+        let hinted_terminal = ProviderError::HttpStatus {
+            status: 429,
+            body: "stop".to_string(),
+            retry_after: None,
+            retryable: Some(false),
+        };
+        assert!(!hinted_terminal.is_retryable());
+        assert!(hinted_terminal.retry_delay(1).is_none());
+    }
+
+    #[test]
+    fn retry_hint_reads_x_should_retry_header() {
+        use reqwest::header::HeaderMap;
+        let mut headers = HeaderMap::new();
+        assert_eq!(retry_hint_from_headers(&headers), None);
+        headers.insert("x-should-retry", "false".parse().unwrap());
+        assert_eq!(retry_hint_from_headers(&headers), Some(false));
+        headers.insert("x-should-retry", "true".parse().unwrap());
+        assert_eq!(retry_hint_from_headers(&headers), Some(true));
+        headers.insert("x-should-retry", "maybe".parse().unwrap());
+        assert_eq!(retry_hint_from_headers(&headers), None);
+    }
+
+    #[tokio::test]
+    async fn x_should_retry_false_returns_first_failed_response_without_retry() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let attempts = std::sync::Arc::new(AtomicUsize::new(0));
+        let seen = attempts.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                seen.fetch_add(1, Ordering::SeqCst);
+                let mut buffer = [0u8; 4096];
+                let _ = socket.read(&mut buffer).await;
+                let body =
+                    r#"{"error":{"message":"fixture rate limit","type":"rate_limit_error"}}"#;
+                let response = format!(
+                    "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nx-should-retry: false\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+        let client = reqwest::Client::new();
+        let config = ProviderConfig {
+            mode: "openai".to_string(),
+            base_url: format!("http://{address}/v1"),
+            api_key: "test".to_string(),
+            model: "gpt-5".to_string(),
+        };
+        let endpoint = format!("http://{address}/v1/chat/completions");
+        let mut body = json!({"model": "gpt-5", "messages": [], "stream": true});
+        let headers = vec![("content-type", "application/json".to_string())];
+        let error = send_provider_request(
+            &client,
+            ProviderProtocol::OpenAiChat,
+            &config,
+            &endpoint,
+            &headers,
+            &mut body,
+            &mut None,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(attempts.load(Ordering::SeqCst), 1, "{error:?}");
+        match error {
+            ProviderError::HttpStatus {
+                status: 429,
+                retryable,
+                ..
+            } => {
+                assert_eq!(retryable, Some(false));
+            }
+            other => panic!("unexpected error: {other:?}"),
         }
     }
 
@@ -4974,6 +5100,7 @@ mod tests {
             status: 429,
             body: "rate limited".to_string(),
             retry_after: advice,
+            retryable: None,
         };
         let delay = error.retry_delay(1).expect("retry delay");
         assert!(delay.as_secs() >= 85, "{delay:?}");

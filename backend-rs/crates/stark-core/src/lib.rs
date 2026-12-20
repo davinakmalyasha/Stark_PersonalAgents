@@ -519,6 +519,7 @@ fn provider_session_error(error: &ProviderError) -> Value {
             status,
             body,
             retry_after,
+            ..
         } => {
             let ty = match *status {
                 429 => "provider.rate-limit",
@@ -5517,6 +5518,7 @@ fn idle_error_for(error: &RunError) -> stark_store::rollout::CompactionErrorPayl
             status,
             body,
             retry_after,
+            ..
         }) => {
             let ty = match status {
                 429 => "provider.rate-limit",

@@ -269,6 +269,7 @@ fn invalid_request(message: impl Into<String>) -> ProviderError {
         status: 400,
         body: message.into(),
         retry_after: None,
+        retryable: None,
     }
 }
 

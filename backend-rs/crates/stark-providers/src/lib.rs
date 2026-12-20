@@ -2813,6 +2813,7 @@ impl Provider {
                 temperature,
                 effort: session.and_then(|session| session.reasoning_effort),
                 max_output_tokens: max_output,
+                native: session.and_then(|session| session.native),
             })?,
             ProviderProtocol::BedrockConverse => bedrock::build_body(&bedrock::RequestBody {
                 config,
@@ -2872,114 +2873,18 @@ impl Provider {
 
         let headers = protocol.headers(config, &body, session);
         let endpoint = protocol.endpoint(config);
-        let max_attempts = request_max_retries();
-        let mut attempt = 0u64;
-        let response = loop {
-            let mut request = if protocol.uses_bearer() {
-                self.client.post(&endpoint).bearer_auth(&config.api_key)
-            } else {
-                self.client.post(&endpoint)
-            };
-            for (name, value) in &headers {
-                request = request.header(*name, value);
-            }
-            let response = match request.json(&body).send().await {
-                Ok(response) => response,
-                Err(error) => {
-                    let failure = if error.is_timeout() {
-                        ProviderError::Transport(format!(
-                            "Timed out connecting to {} after {}s. Check your network or the provider status.",
-                            endpoint, 15
-                        ))
-                    } else if error.is_connect() {
-                        ProviderError::Transport(format!(
-                            "Cannot reach {} (connection failed). Check your network, proxy, or VPN.",
-                            endpoint
-                        ))
-                    } else {
-                        ProviderError::Transport(format!(
-                            "Connection to {} failed: {error}",
-                            endpoint
-                        ))
-                    };
-                    if failure.is_retryable() && attempt < max_attempts {
-                        attempt += 1;
-                        tokio::time::sleep(
-                            failure
-                                .retry_delay(attempt)
-                                .unwrap_or_else(|| backoff_delay(attempt)),
-                        )
-                        .await;
-                        continue;
-                    }
-                    return Err(failure);
-                }
-            };
-            if response.status().is_success() {
-                break response;
-            }
-            let status = response.status().as_u16();
-            let retry_after = RetryAfter::from_headers(response.headers());
-            let body_text = response.text().await.unwrap_or_default();
-            if status == 429 && is_usage_limit_body(&body_text) {
-                return Err(ProviderError::UsageLimit(usage_limit_message(
-                    status,
-                    &body_text,
-                    retry_after,
-                )));
-            }
-            if matches!(status, 429 | 500 | 502 | 503 | 504 | 529 | 408 | 425)
-                && attempt < max_attempts
-            {
-                attempt += 1;
-                // Honor the server's deadline exactly; the retry budget, not a
-                // local clamp, bounds how long the run waits.
-                let delay = retry_after
-                    .map(RetryAfter::remaining)
-                    .unwrap_or_else(|| backoff_delay(attempt));
-                tokio::time::sleep(delay).await;
-                continue;
-            }
-            // Low balance: ask for only what the account can cover and retry
-            // instead of failing the whole turn.
-            if status == 402 {
-                let affordable = affordable_output_tokens(&body_text);
-                if let Some(tokens) = affordable {
-                    let retry_cap = tokens.clamp(256, 65_536);
-                    let current = max_output.unwrap_or(u64::MAX);
-                    if attempt < 2 && retry_cap < current {
-                        attempt += 1;
-                        max_output = Some(retry_cap);
-                        match protocol {
-                            ProviderProtocol::OpenAiResponses => {
-                                body["max_output_tokens"] = json!(retry_cap);
-                            }
-                            ProviderProtocol::Gemini => {
-                                body["generationConfig"]["maxOutputTokens"] = json!(retry_cap);
-                            }
-                            ProviderProtocol::BedrockConverse => {
-                                body["inferenceConfig"]["maxTokens"] = json!(retry_cap);
-                            }
-                            _ => {
-                                body["max_tokens"] = json!(retry_cap);
-                            }
-                        }
-                        continue;
-                    }
-                }
-                return Err(ProviderError::HttpStatus {
-                    status,
-                    body: credit_error(&body_text, affordable),
-                    retry_after: None,
-                });
-            }
-            return Err(ProviderError::HttpStatus {
-                status,
-                body: friendly_status(status, &body_text, (attempt + 1) as usize, retry_after),
-                retry_after,
-            });
-        };
-
+        let response = send_provider_request(
+            &self.client,
+            protocol,
+            config,
+            &endpoint,
+            &headers,
+            &mut body,
+            &mut max_output,
+        )
+        .await?;
+        let gemini_base_body = (protocol == ProviderProtocol::Gemini).then(|| body.clone());
+        let gemini_max_output = max_output;
         let idle = stream_idle_timeout();
         let stream: EventStream = if protocol == ProviderProtocol::BedrockConverse {
             let mut body_stream = response.bytes_stream();
@@ -3026,6 +2931,95 @@ impl Provider {
                     ))?;
                 }
             })
+        } else if protocol == ProviderProtocol::Gemini {
+            let client = self.client.clone();
+            let route_config = config.clone();
+            let request_headers = headers.clone();
+            let request_endpoint = endpoint.clone();
+            let base_body = gemini_base_body.unwrap_or_else(|| body.clone());
+            let base_max_output = gemini_max_output;
+            Box::pin(async_stream::try_stream! {
+                let mut parser = gemini::GeminiStreamParser::default();
+                let mut events = response.bytes_stream().eventsource();
+                let mut token: Option<String> = None;
+                let mut finish_reason: Option<String> = None;
+                let mut dropped: Option<ProviderError> = None;
+                loop {
+                    loop {
+                        let next = match tokio::time::timeout(idle, events.next()).await {
+                            Err(_) => Err(ProviderError::stream(format!(
+                                "no data from the provider for {}s (stream stalled or connection lagging)",
+                                idle.as_secs()
+                            )))?,
+                            Ok(None) => break,
+                            Ok(Some(Err(error))) => {
+                                dropped = Some(ProviderError::stream(format!(
+                                    "connection lost mid-stream: {error}"
+                                )));
+                                break;
+                            }
+                            Ok(Some(Ok(event))) => event,
+                        };
+                        if !gemini::accepts_sse_frame(&next.event, &next.data) {
+                            continue;
+                        }
+                        gemini::update_checkpoint(&next.data, &mut token, &mut finish_reason);
+                        let parsed = parser.parse_event(&next.data)?;
+                        for event in parsed {
+                            yield event;
+                        }
+                    }
+                    let continue_with = token.clone().filter(|_| {
+                        finish_reason
+                            .as_deref()
+                            .is_none_or(|reason| reason == "CONTINUATION")
+                    });
+                    if let Some(continuation) = continue_with {
+                        parser.next_request();
+                        let mut next_body = base_body.clone();
+                        if let Some(object) = next_body.as_object_mut() {
+                            object.insert("continuationToken".to_string(), json!(continuation));
+                        }
+                        let mut next_max_output = base_max_output;
+                        let next_response = send_provider_request(
+                            &client,
+                            ProviderProtocol::Gemini,
+                            &route_config,
+                            &request_endpoint,
+                            &request_headers,
+                            &mut next_body,
+                            &mut next_max_output,
+                        )
+                        .await?;
+                        events = next_response.bytes_stream().eventsource();
+                        token = None;
+                        finish_reason = None;
+                        dropped = None;
+                        continue;
+                    }
+                    if let Some(error) = dropped.take() {
+                        Err(error)?;
+                    }
+                    if finish_reason.as_deref() == Some("CONTINUATION") {
+                        Err(ProviderError::stream(
+                            "Gemini continued the response without a token",
+                        ))?;
+                    }
+                    break;
+                }
+                let mut saw_done = false;
+                for event in parser.finish() {
+                    if matches!(&event, ProviderEvent::Done { .. }) {
+                        saw_done = true;
+                    }
+                    yield event;
+                }
+                if !saw_done {
+                    Err(ProviderError::stream(
+                        "stream disconnected before completion: provider closed the stream without finish metadata",
+                    ))?;
+                }
+            })
         } else {
             let events = response.bytes_stream().eventsource();
             Box::pin(async_stream::try_stream! {
@@ -3033,7 +3027,6 @@ impl Provider {
                 let mut saw_done = false;
                 let mut anthropic_parser = anthropic::AnthropicStreamParser::default();
                 let mut responses_parser = responses::ResponsesStreamParser::default();
-                let mut gemini_parser = gemini::GeminiStreamParser::default();
                 loop {
                     // A stalled connection must surface as an error, not a hang.
                     let next = match tokio::time::timeout(idle, events.next()).await
@@ -3059,18 +3052,16 @@ impl Provider {
                     {
                         continue;
                     }
-                    if protocol == ProviderProtocol::Gemini && !gemini::accepts_sse_frame(&next.event, &next.data) {
-                        continue;
-                    }
                     let parsed = match protocol {
                         ProviderProtocol::AnthropicMessages
                         | ProviderProtocol::AnthropicCompatible => {
                             anthropic_parser.parse_event(&next.data)
                         }
                         ProviderProtocol::OpenAiResponses => responses_parser.parse_event(&next.data),
-                        ProviderProtocol::Gemini => gemini_parser.parse_event(&next.data),
+                        ProviderProtocol::Gemini | ProviderProtocol::BedrockConverse => {
+                            unreachable!("handled above")
+                        }
                         ProviderProtocol::OpenAiChat => parse_sse_data(&next.data),
-                        ProviderProtocol::BedrockConverse => unreachable!("handled above"),
                     };
                     let parsed = match parsed {
                         Ok(parsed) => parsed,
@@ -3078,14 +3069,6 @@ impl Provider {
                         Err(error) => Err(error)?,
                     };
                     for event in parsed {
-                        if matches!(&event, ProviderEvent::Done { .. }) {
-                            saw_done = true;
-                        }
-                        yield event;
-                    }
-                }
-                if protocol == ProviderProtocol::Gemini && !saw_done {
-                    for event in gemini_parser.finish() {
                         if matches!(&event, ProviderEvent::Done { .. }) {
                             saw_done = true;
                         }
@@ -3104,13 +3087,12 @@ impl Provider {
                         ProviderProtocol::OpenAiResponses => {
                             "stream disconnected before completion: provider closed the stream without response.completed"
                         }
-                        ProviderProtocol::Gemini => {
-                            "stream disconnected before completion: provider closed the stream without finish metadata"
+                        ProviderProtocol::Gemini | ProviderProtocol::BedrockConverse => {
+                            unreachable!("handled above")
                         }
                         ProviderProtocol::OpenAiChat => {
                             "stream disconnected before completion: provider closed the stream without a finish_reason or [DONE]"
                         }
-                        ProviderProtocol::BedrockConverse => unreachable!("handled above"),
                     };
                     Err(ProviderError::stream(message))?;
                 }
@@ -3122,6 +3104,116 @@ impl Provider {
         } else {
             stream
         })
+    }
+}
+
+async fn send_provider_request(
+    client: &reqwest::Client,
+    protocol: ProviderProtocol,
+    config: &ProviderConfig,
+    endpoint: &str,
+    headers: &[(&'static str, String)],
+    body: &mut Value,
+    max_output: &mut Option<u64>,
+) -> Result<reqwest::Response, ProviderError> {
+    let max_attempts = request_max_retries();
+    let mut attempt = 0u64;
+    loop {
+        let mut request = if protocol.uses_bearer() {
+            client.post(endpoint).bearer_auth(&config.api_key)
+        } else {
+            client.post(endpoint)
+        };
+        for (name, value) in headers {
+            request = request.header(*name, value);
+        }
+        let response = match request.json(&*body).send().await {
+            Ok(response) => response,
+            Err(error) => {
+                let failure = if error.is_timeout() {
+                    ProviderError::Transport(format!(
+                        "Timed out connecting to {} after {}s. Check your network or the provider status.",
+                        endpoint, 15
+                    ))
+                } else if error.is_connect() {
+                    ProviderError::Transport(format!(
+                        "Cannot reach {} (connection failed). Check your network, proxy, or VPN.",
+                        endpoint
+                    ))
+                } else {
+                    ProviderError::Transport(format!("Connection to {} failed: {error}", endpoint))
+                };
+                if failure.is_retryable() && attempt < max_attempts {
+                    attempt += 1;
+                    tokio::time::sleep(
+                        failure
+                            .retry_delay(attempt)
+                            .unwrap_or_else(|| backoff_delay(attempt)),
+                    )
+                    .await;
+                    continue;
+                }
+                return Err(failure);
+            }
+        };
+        if response.status().is_success() {
+            return Ok(response);
+        }
+        let status = response.status().as_u16();
+        let retry_after = RetryAfter::from_headers(response.headers());
+        let body_text = response.text().await.unwrap_or_default();
+        if status == 429 && is_usage_limit_body(&body_text) {
+            return Err(ProviderError::UsageLimit(usage_limit_message(
+                status,
+                &body_text,
+                retry_after,
+            )));
+        }
+        if matches!(status, 429 | 500 | 502 | 503 | 504 | 529 | 408 | 425) && attempt < max_attempts
+        {
+            attempt += 1;
+            let delay = retry_after
+                .map(RetryAfter::remaining)
+                .unwrap_or_else(|| backoff_delay(attempt));
+            tokio::time::sleep(delay).await;
+            continue;
+        }
+        if status == 402 {
+            let affordable = affordable_output_tokens(&body_text);
+            if let Some(tokens) = affordable {
+                let retry_cap = tokens.clamp(256, 65_536);
+                let current = max_output.unwrap_or(u64::MAX);
+                if attempt < 2 && retry_cap < current {
+                    attempt += 1;
+                    *max_output = Some(retry_cap);
+                    match protocol {
+                        ProviderProtocol::OpenAiResponses => {
+                            body["max_output_tokens"] = json!(retry_cap);
+                        }
+                        ProviderProtocol::Gemini => {
+                            body["generationConfig"]["maxOutputTokens"] = json!(retry_cap);
+                        }
+                        ProviderProtocol::BedrockConverse => {
+                            body["inferenceConfig"]["maxTokens"] = json!(retry_cap);
+                        }
+                        _ => {
+                            body["max_tokens"] = json!(retry_cap);
+                        }
+                    }
+                    continue;
+                }
+            }
+            return Err(ProviderError::HttpStatus {
+                status,
+                body: credit_error(&body_text, affordable),
+                retry_after: None,
+            });
+        }
+        return Err(ProviderError::HttpStatus {
+            status,
+            body: friendly_status(status, &body_text, (attempt + 1) as usize, retry_after),
+            retry_after,
+        });
     }
 }
 

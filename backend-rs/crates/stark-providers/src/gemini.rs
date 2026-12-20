@@ -3,10 +3,12 @@
 //! Ports upstream `vendor/opencode/packages/ai/src/protocols/gemini.ts` for
 //! Stark's message/tool surface, including `thoughtSignature` replay on
 //! reasoning, visible-text and function-call parts (with upstream's
-//! skip-signature sentinel for unsigned Gemini 3 calls). Continuation-token
-//! request replay, inline media output, safety settings and native model
-//! generation options are not yet represented by Stark's contract; multiple
-//! visible text blocks are flattened into one assistant text part.
+//! skip-signature sentinel for unsigned Gemini 3 calls), continuation-token
+//! request chaining with continued-usage aggregation, and native generation
+//! options (`cachedContent`, `safetySettings`, `serviceTier`,
+//! `thinkingConfig` with budget fitting, and unknown `generationConfig` keys).
+//! Inline media output and multiple visible text blocks (flattened into one
+//! assistant text part) are not yet represented by Stark's event contract.
 
 use std::collections::{HashMap, HashSet};
 
@@ -44,6 +46,51 @@ pub(crate) fn endpoint(config: &ProviderConfig) -> String {
     }
 }
 
+/// Update continuation checkpoint state from one SSE data frame, matching
+/// upstream `GeminiCheckpoint` decoding and transport token retention.
+pub(crate) fn update_checkpoint(
+    data: &str,
+    token: &mut Option<String>,
+    finish_reason: &mut Option<String>,
+) {
+    let Ok(value) = serde_json::from_str::<Value>(data) else {
+        return;
+    };
+    let Some(candidate) = value
+        .get("candidates")
+        .and_then(Value::as_array)
+        .and_then(|candidates| candidates.first())
+        .and_then(Value::as_object)
+    else {
+        return;
+    };
+    let finish = match candidate.get("finishReason") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(reason))
+            if reason.is_empty() || reason == "FINISH_REASON_UNSPECIFIED" =>
+        {
+            None
+        }
+        Some(Value::String(reason)) => Some(reason.clone()),
+        Some(_) => return,
+    };
+    let next_token = match candidate.get("continuationToken") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(token)) => Some(token.clone()),
+        Some(_) => return,
+    };
+    *token = next_token.or_else(|| {
+        if finish.is_some() {
+            None
+        } else {
+            token.clone()
+        }
+    });
+    if let Some(finish) = finish {
+        *finish_reason = Some(finish);
+    }
+}
+
 pub(crate) fn accepts_sse_frame(_event_name: &str, data: &str) -> bool {
     !data.is_empty() && data != "null" && data != ": keepalive" && data != "[DONE]"
 }
@@ -55,6 +102,104 @@ pub(crate) struct RequestBody<'a> {
     pub temperature: f64,
     pub effort: Option<&'a str>,
     pub max_output_tokens: Option<u64>,
+    /// Resolved upstream model `native` provider options.
+    pub native: Option<&'a Value>,
+}
+
+const MIN_THINKING_BUDGET: f64 = 512.0;
+
+#[derive(Clone, Debug, Default)]
+struct NativeOptions {
+    cached_content: Option<String>,
+    safety_settings: Option<Vec<Value>>,
+    service_tier: Option<String>,
+    thinking_config: Option<Map<String, Value>>,
+    extra: Map<String, Value>,
+}
+
+fn parse_safety_settings(value: &Value) -> Option<Vec<Value>> {
+    let items = value.as_array()?;
+    let mut output = Vec::with_capacity(items.len());
+    for item in items {
+        let object = item.as_object()?;
+        let category = object.get("category")?.as_str()?;
+        let threshold = object.get("threshold")?.as_str()?;
+        output.push(json!({"category": category, "threshold": threshold}));
+    }
+    Some(output)
+}
+
+fn parse_thinking_config(value: &Value) -> Option<Map<String, Value>> {
+    let object = value.as_object()?;
+    let mut output = Map::new();
+    if let Some(budget) = object
+        .get("thinkingBudget")
+        .filter(|value| value.is_number())
+    {
+        output.insert("thinkingBudget".to_string(), budget.clone());
+    }
+    if let Some(include) = object
+        .get("includeThoughts")
+        .filter(|value| value.is_boolean())
+    {
+        output.insert("includeThoughts".to_string(), include.clone());
+    }
+    if let Some(level) = object.get("thinkingLevel").and_then(Value::as_str) {
+        output.insert("thinkingLevel".to_string(), json!(level));
+    }
+    Some(output)
+}
+
+fn parse_native_options(native: Option<&Value>) -> Result<NativeOptions, ProviderError> {
+    let mut parsed = NativeOptions::default();
+    let Some(native) = native else {
+        return Ok(parsed);
+    };
+    let object = native
+        .as_object()
+        .ok_or_else(|| invalid_request("Gemini provider options must be an object"))?;
+    const KNOWN: [&str; 4] = [
+        "cachedContent",
+        "safetySettings",
+        "serviceTier",
+        "thinkingConfig",
+    ];
+    for (key, value) in object {
+        if !KNOWN.contains(&key.as_str()) {
+            parsed.extra.insert(key.clone(), value.clone());
+        }
+    }
+    if let Some(cached) = object.get("cachedContent").and_then(Value::as_str) {
+        parsed.cached_content = Some(cached.to_string());
+    }
+    if let Some(settings) = object.get("safetySettings")
+        && let Some(settings) = parse_safety_settings(settings)
+    {
+        parsed.safety_settings = Some(settings);
+    }
+    if let Some(tier) = object.get("serviceTier").and_then(Value::as_str) {
+        parsed.service_tier = Some(tier.to_string());
+    }
+    if let Some(thinking) = object.get("thinkingConfig")
+        && let Some(thinking) = parse_thinking_config(thinking)
+    {
+        parsed.thinking_config = Some(thinking);
+    }
+    Ok(parsed)
+}
+
+fn fit_thinking_budget(budget: &mut Value, max_tokens: Option<u64>) {
+    let Some(max_tokens) = max_tokens else {
+        return;
+    };
+    let Some(value) = budget.as_f64() else {
+        return;
+    };
+    let maximum = max_tokens as f64;
+    if value > maximum / 2.0 {
+        let fitted = (maximum / 2.0).floor().max(MIN_THINKING_BUDGET);
+        *budget = json!(fitted as u64);
+    }
 }
 
 fn invalid_request(message: impl Into<String>) -> ProviderError {
@@ -104,6 +249,7 @@ fn lower_media(image: &ImagePart) -> Result<Value, ProviderError> {
 }
 
 pub(crate) fn build_body(input: &RequestBody<'_>) -> Result<Value, ProviderError> {
+    let options = parse_native_options(input.native)?;
     let omit_ids = omits_function_call_ids(&input.config.model);
     let metadata_key = crate::metadata_key(ProviderProtocol::Gemini, input.config);
     let mut contents: Vec<Value> = Vec::new();
@@ -289,20 +435,53 @@ pub(crate) fn build_body(input: &RequestBody<'_>) -> Result<Value, ProviderError
         })
         .collect();
 
-    let mut generation = Map::new();
+    let thinking_config = if let Some(mut config) = options.thinking_config {
+        if !config.contains_key("includeThoughts") {
+            config.insert("includeThoughts".to_string(), json!(true));
+        }
+        if let Some(budget) = config.get_mut("thinkingBudget") {
+            fit_thinking_budget(budget, input.max_output_tokens);
+        }
+        Some(config)
+    } else {
+        input
+            .effort
+            .and_then(normalize_reasoning_effort)
+            .map(|effort| {
+                let mut config = Map::new();
+                config.insert("includeThoughts".to_string(), json!(true));
+                config.insert("thinkingLevel".to_string(), json!(effort));
+                config
+            })
+    };
+
+    // Unknown native keys merge under generationConfig; mapped fields win.
+    let mut generation = options.extra;
     if let Some(max_tokens) = input.max_output_tokens {
         generation.insert("maxOutputTokens".to_string(), json!(max_tokens));
     }
-    generation.insert("temperature".to_string(), json!(input.temperature));
-    if let Some(effort) = input.effort.and_then(normalize_reasoning_effort) {
-        generation.insert(
-            "thinkingConfig".to_string(),
-            json!({"includeThoughts": true, "thinkingLevel": effort}),
-        );
+    let temperature =
+        if input.temperature.fract() == 0.0 && input.temperature.abs() <= 9_007_199_254_740_992.0 {
+            json!(input.temperature as i64)
+        } else {
+            json!(input.temperature)
+        };
+    generation.insert("temperature".to_string(), temperature);
+    if let Some(thinking) = thinking_config {
+        generation.insert("thinkingConfig".to_string(), Value::Object(thinking));
     }
 
     let mut body = Map::new();
+    if let Some(cached) = options.cached_content {
+        body.insert("cachedContent".to_string(), json!(cached));
+    }
     body.insert("contents".to_string(), Value::Array(contents));
+    if let Some(settings) = options.safety_settings {
+        body.insert("safetySettings".to_string(), Value::Array(settings));
+    }
+    if let Some(service_tier) = options.service_tier {
+        body.insert("serviceTier".to_string(), json!(service_tier));
+    }
     if !system.is_empty() {
         body.insert("systemInstruction".to_string(), json!({"parts": system}));
     }
@@ -354,6 +533,7 @@ pub(crate) struct GeminiStreamParser {
     finish_reason: Option<String>,
     prompt_block_reason: Option<String>,
     usage: Option<Value>,
+    continued_usage: Vec<Value>,
     has_tool_calls: bool,
     next_tool_index: usize,
     seen_call_ids: HashSet<String>,
@@ -365,6 +545,14 @@ pub(crate) struct GeminiStreamParser {
 }
 
 impl GeminiStreamParser {
+    /// Reset per-request parser state for a `continuationToken` request.
+    pub(crate) fn next_request(&mut self) {
+        self.finish_reason = None;
+        self.prompt_block_reason = None;
+        let usage = self.usage.take().unwrap_or_else(|| json!({}));
+        self.continued_usage.push(usage);
+    }
+
     fn end_reasoning(&mut self, events: &mut Vec<ProviderEvent>) {
         if !self.reasoning_open {
             return;
@@ -431,11 +619,9 @@ impl GeminiStreamParser {
                 && reason != "FINISH_REASON_UNSPECIFIED"
             {
                 if reason == "CONTINUATION" {
-                    return Err(stream_error(
-                        "Gemini continued the response without a continuation token",
-                    ));
-                }
-                if content_filtered(reason) {
+                    // The transport continues the response with the candidate's
+                    // `continuationToken`; the parser reset happens via next_request.
+                } else if content_filtered(reason) {
                     // kept for finish mapping as a filter reason
                 } else if recoverable_finish(reason) {
                     return Err(stream_error(format!(
@@ -570,6 +756,7 @@ impl GeminiStreamParser {
         if self.finish_reason.is_none()
             && self.prompt_block_reason.is_none()
             && self.usage.is_none()
+            && self.continued_usage.is_empty()
         {
             return Vec::new();
         }
@@ -577,7 +764,11 @@ impl GeminiStreamParser {
         let mut events = Vec::new();
         self.end_reasoning(&mut events);
         self.end_text(&mut events);
-        if let Some(usage) = self.usage.take() {
+        if !self.continued_usage.is_empty() {
+            let mut requests = std::mem::take(&mut self.continued_usage);
+            requests.push(self.usage.take().unwrap_or_else(|| json!({})));
+            events.push(ProviderEvent::Usage(parse_continued_usage(&requests)));
+        } else if let Some(usage) = self.usage.take() {
             events.push(ProviderEvent::Usage(parse_usage(&usage)));
         }
         let finish = if let Some(reason) = &self.finish_reason {
@@ -651,6 +842,42 @@ fn parse_usage(usage: &Value) -> Usage {
     }
 }
 
+fn parse_continued_usage(requests: &[Value]) -> Usage {
+    let first = requests.first().cloned().unwrap_or(Value::Null);
+    let first_tokens = |key: &str| first.get(key).and_then(Value::as_u64).unwrap_or(0);
+    let sum = |key: &str| -> u64 {
+        requests
+            .iter()
+            .map(|request| request.get(key).and_then(Value::as_u64).unwrap_or(0))
+            .sum()
+    };
+    let input_tokens =
+        first_tokens("promptTokenCount").saturating_add(first_tokens("toolUsePromptTokenCount"));
+    let cached = first_tokens("cachedContentTokenCount").min(input_tokens);
+    let visible = sum("candidatesTokenCount");
+    let thoughts = sum("thoughtsTokenCount");
+    let output_tokens = visible.saturating_add(thoughts);
+    let cost: f64 = requests
+        .iter()
+        .map(|request| {
+            request
+                .get("cost")
+                .or_else(|| request.get("total_cost"))
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0)
+        })
+        .sum();
+    Usage {
+        input_tokens,
+        cached_tokens: cached,
+        output_tokens,
+        reasoning_tokens: thoughts,
+        total_tokens: input_tokens.saturating_add(output_tokens),
+        cost,
+        cache_ttl: None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Mutex};
@@ -712,6 +939,7 @@ mod tests {
             temperature: 0.2,
             effort: Some("high"),
             max_output_tokens: Some(2048),
+            native: None,
         })
         .unwrap();
         assert_eq!(
@@ -777,6 +1005,7 @@ mod tests {
             temperature: 0.0,
             effort: None,
             max_output_tokens: None,
+            native: None,
         })
         .unwrap();
         assert_eq!(
@@ -806,6 +1035,7 @@ mod tests {
             temperature: 0.0,
             effort: None,
             max_output_tokens: None,
+            native: None,
         })
         .unwrap();
         assert_eq!(
@@ -832,6 +1062,7 @@ mod tests {
             temperature: 0.0,
             effort: None,
             max_output_tokens: None,
+            native: None,
         })
         .unwrap_err();
         assert!(
@@ -1109,6 +1340,7 @@ mod tests {
             temperature: 0.0,
             effort: None,
             max_output_tokens: None,
+            native: None,
         })
         .unwrap();
         assert_eq!(
@@ -1159,6 +1391,7 @@ mod tests {
             temperature: 0.0,
             effort: None,
             max_output_tokens: None,
+            native: None,
         })
         .unwrap();
         assert_eq!(
@@ -1206,6 +1439,7 @@ mod tests {
             temperature: 0.0,
             effort: None,
             max_output_tokens: None,
+            native: None,
         })
         .unwrap();
         assert_eq!(
@@ -1398,5 +1632,454 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn lowers_native_generation_options_and_thinking_budget() {
+        let config = test_config("google", "gemini-3-pro");
+        let native = json!({
+            "cachedContent": "cachedContents/example",
+            "safetySettings": [{"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_ONLY_HIGH"}],
+            "serviceTier": "priority",
+            "thinkingConfig": {"thinkingBudget": 0, "includeThoughts": false, "thinkingLevel": "high"},
+            "topK": 12,
+            "seed": 42
+        });
+        let body = build_body(&RequestBody {
+            config: &config,
+            messages: &[ChatMessage::user("hi")],
+            tools: &[],
+            temperature: 0.2,
+            effort: None,
+            max_output_tokens: Some(20),
+            native: Some(&native),
+        })
+        .unwrap();
+        assert_eq!(body["cachedContent"], json!("cachedContents/example"));
+        assert_eq!(
+            body["safetySettings"],
+            json!([{"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_ONLY_HIGH"}])
+        );
+        assert_eq!(body["serviceTier"], json!("priority"));
+        assert_eq!(
+            body["generationConfig"],
+            json!({
+                "topK": 12,
+                "seed": 42,
+                "maxOutputTokens": 20,
+                "temperature": 0.2,
+                "thinkingConfig": {
+                    "thinkingBudget": 0,
+                    "includeThoughts": false,
+                    "thinkingLevel": "high"
+                }
+            })
+        );
+
+        let filtered = build_body(&RequestBody {
+            config: &config,
+            messages: &[ChatMessage::user("hi")],
+            tools: &[],
+            temperature: 0.0,
+            effort: None,
+            max_output_tokens: None,
+            native: Some(
+                &json!({"thinkingConfig": {"thinkingBudget": "invalid", "includeThoughts": false}}),
+            ),
+        })
+        .unwrap();
+        assert_eq!(
+            filtered["generationConfig"]["thinkingConfig"],
+            json!({"includeThoughts": false})
+        );
+        let defaulted = build_body(&RequestBody {
+            config: &config,
+            messages: &[ChatMessage::user("hi")],
+            tools: &[],
+            temperature: 0.0,
+            effort: None,
+            max_output_tokens: None,
+            native: Some(&json!({"thinkingConfig": {"thinkingLevel": "high"}})),
+        })
+        .unwrap();
+        assert_eq!(
+            defaulted["generationConfig"]["thinkingConfig"],
+            json!({"includeThoughts": true, "thinkingLevel": "high"})
+        );
+        let empty_safety = build_body(&RequestBody {
+            config: &config,
+            messages: &[ChatMessage::user("hi")],
+            tools: &[],
+            temperature: 0.0,
+            effort: None,
+            max_output_tokens: None,
+            native: Some(&json!({"safetySettings": []})),
+        })
+        .unwrap();
+        assert_eq!(empty_safety["safetySettings"], json!([]));
+        let ignored = build_body(&RequestBody {
+            config: &config,
+            messages: &[ChatMessage::user("hi")],
+            tools: &[],
+            temperature: 0.0,
+            effort: None,
+            max_output_tokens: None,
+            native: Some(&json!({
+                "serviceTier": 1,
+                "safetySettings": [{"category": 1}],
+                "thinkingConfig": "invalid"
+            })),
+        })
+        .unwrap();
+        assert!(ignored.get("serviceTier").is_none());
+        assert!(ignored.get("safetySettings").is_none());
+        assert!(ignored["generationConfig"].get("thinkingConfig").is_none());
+
+        let budget = |value: f64, max_tokens: u64| {
+            let number = if value.fract() == 0.0 {
+                json!(value as i64)
+            } else {
+                json!(value)
+            };
+            let native = json!({"thinkingConfig": {"thinkingBudget": number}});
+            let body = build_body(&RequestBody {
+                config: &config,
+                messages: &[ChatMessage::user("hi")],
+                tools: &[],
+                temperature: 0.0,
+                effort: None,
+                max_output_tokens: Some(max_tokens),
+                native: Some(&native),
+            })
+            .unwrap();
+            body["generationConfig"]["thinkingConfig"]["thinkingBudget"].clone()
+        };
+        assert_eq!(budget(32_768.0, 32_000), json!(16_000));
+        assert_eq!(budget(8_000.0, 32_000), json!(8_000));
+        assert_eq!(budget(-1.0, 32_000), json!(-1));
+        assert_eq!(budget(8_192.0, 1_000), json!(512));
+    }
+
+    #[derive(Clone)]
+    enum MockResponse {
+        Sse(Vec<Value>),
+        Dropped(Vec<Value>),
+    }
+
+    fn sse_payload(events: &[Value]) -> String {
+        events
+            .iter()
+            .map(|event| format!("data: {event}\n\n"))
+            .collect()
+    }
+
+    async fn spawn_gemini_server(responses: Vec<MockResponse>) -> (String, Arc<Mutex<Vec<Value>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let captured: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen = captured.clone();
+        tokio::spawn(async move {
+            for response in responses {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buffer = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let separator = [13u8, 10u8, 13, 10];
+                let body = loop {
+                    let Ok(read) = socket.read(&mut chunk).await else {
+                        return;
+                    };
+                    if read == 0 {
+                        return;
+                    }
+                    buffer.extend_from_slice(&chunk[..read]);
+                    let Some(position) = buffer
+                        .windows(separator.len())
+                        .position(|window| window == separator)
+                    else {
+                        continue;
+                    };
+                    let head = String::from_utf8_lossy(&buffer[..position]);
+                    let length = head
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    if buffer.len() >= position + separator.len() + length {
+                        let body = &buffer
+                            [position + separator.len()..position + separator.len() + length];
+                        break serde_json::from_slice::<Value>(body).unwrap_or(Value::Null);
+                    }
+                };
+                seen.lock().unwrap().push(body);
+                let (payload, dropped) = match response {
+                    MockResponse::Sse(events) => (sse_payload(&events), false),
+                    MockResponse::Dropped(events) => (sse_payload(&events), true),
+                };
+                let mut reply = Vec::new();
+                reply.extend_from_slice(b"HTTP/1.1 200 OK\r\n");
+                reply.extend_from_slice(b"Content-Type: text/event-stream\r\n");
+                reply.extend_from_slice(b"Connection: close\r\n");
+                let length = if dropped {
+                    payload.len() + 100
+                } else {
+                    payload.len()
+                };
+                reply.extend_from_slice(format!("Content-Length: {length}\r\n\r\n").as_bytes());
+                reply.extend_from_slice(payload.as_bytes());
+                let _ = socket.write_all(&reply).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        (format!("http://{address}/v1beta"), captured)
+    }
+
+    async fn collect_gemini_events(base_url: &str) -> Result<Vec<ProviderEvent>, ProviderError> {
+        let provider = Provider::new(ProviderConfig {
+            mode: "google".to_string(),
+            base_url: base_url.to_string(),
+            api_key: "test-key".to_string(),
+            model: "gemini-3-pro".to_string(),
+        })
+        .unwrap()
+        .with_protocol(ProviderProtocol::Gemini);
+        let mut stream = provider
+            .stream_chat(&[ChatMessage::user("Count.")], &[], 0.0)
+            .await?;
+        let mut events = Vec::new();
+        while let Some(event) = stream.next().await {
+            events.push(event?);
+        }
+        Ok(events)
+    }
+
+    fn text_response(text: &str, extra: Value) -> Value {
+        let mut candidate = json!({
+            "content": {"role": "model", "parts": [{"text": text}]}
+        });
+        if let Some(extra) = extra.as_object() {
+            for (key, value) in extra {
+                candidate[key] = value.clone();
+            }
+        }
+        json!({"candidates": [candidate]})
+    }
+
+    fn continuation_response(token: Option<&str>) -> Value {
+        let mut candidate = json!({
+            "content": {"role": "model", "parts": [{"text": ""}]},
+            "finishReason": "CONTINUATION"
+        });
+        if let Some(token) = token {
+            candidate["continuationToken"] = json!(token);
+        }
+        json!({"candidates": [candidate]})
+    }
+
+    #[tokio::test]
+    async fn gemini_continuation_stitches_text_and_resends_tokens() {
+        let responses = vec![
+            MockResponse::Sse(vec![
+                json!({"candidates":[{"content":{"role":"model","parts":[{"text":"plan","thought":true,"thoughtSignature":"sig_1"}]}}]}),
+                text_response("THIRTEEN THOUSAND TWO", json!({})),
+                continuation_response(Some("token-1")),
+            ]),
+            MockResponse::Sse(vec![
+                text_response(" HUNDRED SEVEN", json!({})),
+                text_response("TY-TWO", json!({"continuationToken": "checkpoint"})),
+                continuation_response(Some("token-2")),
+            ]),
+            MockResponse::Sse(vec![text_response(
+                " DONE",
+                json!({"finishReason": "STOP"}),
+            )]),
+        ];
+        let (base_url, bodies) = spawn_gemini_server(responses).await;
+        let events = collect_gemini_events(&base_url).await.unwrap();
+        let text: String = events
+            .iter()
+            .filter_map(|event| match event {
+                ProviderEvent::Text(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "THIRTEEN THOUSAND TWO HUNDRED SEVENTY-TWO DONE");
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, ProviderEvent::TextStart { .. }))
+                .count(),
+            1
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, ProviderEvent::TextEnd { .. }))
+                .count(),
+            1
+        );
+        assert!(events.iter().any(|event| matches!(
+            event,
+            ProviderEvent::ReasoningEnd { native: Some(native), .. }
+                if native == &json!({"thoughtSignature": "sig_1"})
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            ProviderEvent::Done { finish_reason: Some(reason) } if reason == "STOP"
+        )));
+        let bodies = bodies.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 3, "{bodies:?}");
+        assert!(bodies[0].get("continuationToken").is_none());
+        let mut first_with_token = bodies[0].clone();
+        first_with_token["continuationToken"] = json!("token-1");
+        assert_eq!(bodies[1], first_with_token);
+        let mut second_with_token = bodies[0].clone();
+        second_with_token["continuationToken"] = json!("token-2");
+        assert_eq!(bodies[2], second_with_token);
+    }
+
+    #[tokio::test]
+    async fn gemini_continuation_combines_usage_across_requests() {
+        let usage = [
+            json!({"promptTokenCount": 142, "toolUsePromptTokenCount": 5, "candidatesTokenCount": 32768, "totalTokenCount": 32915}),
+            json!({"promptTokenCount": 32910, "candidatesTokenCount": 32768, "totalTokenCount": 65678}),
+            json!({"promptTokenCount": 65678, "cachedContentTokenCount": 32911, "candidatesTokenCount": 32768, "totalTokenCount": 98446}),
+            json!({"promptTokenCount": 98446, "cachedContentTokenCount": 65679, "toolUsePromptTokenCount": 7, "candidatesTokenCount": 7257, "totalTokenCount": 105710}),
+        ];
+        let responses = vec![
+            MockResponse::Sse(vec![
+                json!({
+                    "candidates": [{"content": {"role": "model", "parts": [{"text": "a"}]}}],
+                    "usageMetadata": {"promptTokenCount": 120, "candidatesTokenCount": 10, "totalTokenCount": 130}
+                }),
+                json!({
+                    "candidates": [{"content": {"role": "model", "parts": [{"text": ""}]}, "finishReason": "CONTINUATION", "continuationToken": "token-1"}],
+                    "usageMetadata": usage[0]
+                }),
+            ]),
+            MockResponse::Sse(vec![json!({
+                "candidates": [{"content": {"role": "model", "parts": [{"text": ""}]}, "finishReason": "CONTINUATION", "continuationToken": "token-2"}],
+                "usageMetadata": usage[1]
+            })]),
+            MockResponse::Sse(vec![json!({
+                "candidates": [{"content": {"role": "model", "parts": [{"text": ""}]}, "finishReason": "CONTINUATION", "continuationToken": "token-3"}],
+                "usageMetadata": usage[2]
+            })]),
+            MockResponse::Sse(vec![json!({
+                "candidates": [{"content": {"role": "model", "parts": [{"text": "b"}]}, "finishReason": "STOP"}],
+                "usageMetadata": usage[3]
+            })]),
+        ];
+        let (base_url, bodies) = spawn_gemini_server(responses).await;
+        let events = collect_gemini_events(&base_url).await.unwrap();
+        let usage = events
+            .iter()
+            .find_map(|event| match event {
+                ProviderEvent::Usage(usage) => Some(usage.clone()),
+                _ => None,
+            })
+            .expect("usage");
+        assert_eq!(usage.input_tokens, 147);
+        assert_eq!(usage.cached_tokens, 0);
+        assert_eq!(usage.output_tokens, 105561);
+        assert_eq!(usage.reasoning_tokens, 0);
+        assert_eq!(usage.total_tokens, 105708);
+        assert_eq!(bodies.lock().unwrap().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn gemini_continuation_resumes_at_checkpoint_and_after_drop() {
+        let responses = vec![
+            MockResponse::Sse(vec![
+                text_response("THIRTEEN", json!({})),
+                text_response(" THOUSAND", json!({"continuationToken": "checkpoint-1"})),
+            ]),
+            MockResponse::Sse(vec![text_response(" TWO", json!({"finishReason": "STOP"}))]),
+        ];
+        let (base_url, bodies) = spawn_gemini_server(responses).await;
+        let events = collect_gemini_events(&base_url).await.unwrap();
+        let text: String = events
+            .iter()
+            .filter_map(|event| match event {
+                ProviderEvent::Text(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "THIRTEEN THOUSAND TWO");
+        let bodies = bodies.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 2);
+        let mut expected = bodies[0].clone();
+        expected["continuationToken"] = json!("checkpoint-1");
+        assert_eq!(bodies[1], expected);
+
+        let responses = vec![
+            MockResponse::Dropped(vec![
+                text_response("THIRTEEN", json!({})),
+                text_response(" THOUSAND", json!({"continuationToken": "checkpoint-1"})),
+            ]),
+            MockResponse::Sse(vec![text_response(" TWO", json!({"finishReason": "STOP"}))]),
+        ];
+        let (base_url, bodies) = spawn_gemini_server(responses).await;
+        let events = collect_gemini_events(&base_url).await.unwrap();
+        let text: String = events
+            .iter()
+            .filter_map(|event| match event {
+                ProviderEvent::Text(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "THIRTEEN THOUSAND TWO");
+        let bodies = bodies.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 2);
+        let mut expected = bodies[0].clone();
+        expected["continuationToken"] = json!("checkpoint-1");
+        assert_eq!(bodies[1], expected);
+
+        let responses = vec![MockResponse::Dropped(vec![text_response(
+            "Partial",
+            json!({}),
+        )])];
+        let (base_url, bodies) = spawn_gemini_server(responses).await;
+        let error = collect_gemini_events(&base_url).await.unwrap_err();
+        assert!(
+            error.to_string().contains("connection lost mid-stream")
+                || error.to_string().contains("stream disconnected"),
+            "{error}"
+        );
+        assert_eq!(bodies.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn gemini_continuation_errors_without_token_and_stops_on_length() {
+        let responses = vec![MockResponse::Sse(vec![
+            text_response("Partial", json!({})),
+            continuation_response(None),
+        ])];
+        let (base_url, bodies) = spawn_gemini_server(responses).await;
+        let error = collect_gemini_events(&base_url).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Gemini continued the response without a token"),
+            "{error}"
+        );
+        assert_eq!(bodies.lock().unwrap().len(), 1);
+
+        let responses = vec![MockResponse::Sse(vec![text_response(
+            "Partial",
+            json!({"finishReason": "MAX_TOKENS", "continuationToken": "token-1"}),
+        )])];
+        let (base_url, bodies) = spawn_gemini_server(responses).await;
+        let events = collect_gemini_events(&base_url).await.unwrap();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            ProviderEvent::Done { finish_reason: Some(reason) } if reason == "MAX_TOKENS"
+        )));
+        assert_eq!(bodies.lock().unwrap().len(), 1);
     }
 }

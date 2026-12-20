@@ -1707,6 +1707,7 @@ struct UsageBreakdown {
     output: Option<u64>,
     reasoning: Option<u64>,
     context_tokens: Option<u64>,
+    cost: Option<f64>,
     cache_ttl: Option<String>,
 }
 
@@ -1783,6 +1784,7 @@ fn parse_usage_snapshot(usage: &Value) -> UsageBreakdown {
         output,
         reasoning,
         context_tokens,
+        cost: crate::usage_provider_cost(usage),
         cache_ttl: usage_cache_ttl(usage),
     }
 }
@@ -1801,6 +1803,7 @@ fn merge_usage(
             output: right.output.or(left.output),
             reasoning: right.reasoning.or(left.reasoning),
             context_tokens: right.context_tokens.or(left.context_tokens),
+            cost: right.cost.or(left.cost),
             cache_ttl: right.cache_ttl.or(left.cache_ttl),
         }),
     }
@@ -1819,10 +1822,12 @@ impl UsageBreakdown {
             context_tokens: self.context_tokens,
             input_tokens,
             cached_tokens: cache_read,
+            cache_write_tokens: cache_write,
             output_tokens,
             reasoning_tokens: self.reasoning.unwrap_or(0),
             total_tokens: input_tokens.saturating_add(output_tokens),
-            cost: 0.0,
+            cost: self.cost.unwrap_or(0.0),
+            cost_from_provider: self.cost.is_some(),
             cache_ttl: self.cache_ttl,
         }
     }

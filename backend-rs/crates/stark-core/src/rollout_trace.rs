@@ -280,12 +280,23 @@ pub async fn record_usage(
     input: u64,
     output: u64,
     cached: Option<u64>,
+    cache_write: Option<u64>,
     reasoning: Option<u64>,
     total: Option<u64>,
     cost: Option<f64>,
 ) {
     record_usage_with_source(
-        store, writer, chat_id, input, output, cached, reasoning, total, cost, None,
+        store,
+        writer,
+        chat_id,
+        input,
+        output,
+        cached,
+        cache_write,
+        reasoning,
+        total,
+        cost,
+        None,
     )
     .await;
 }
@@ -298,6 +309,7 @@ pub async fn record_usage_with_source(
     input: u64,
     output: u64,
     cached: Option<u64>,
+    cache_write: Option<u64>,
     reasoning: Option<u64>,
     total: Option<u64>,
     cost: Option<f64>,
@@ -312,6 +324,7 @@ pub async fn record_usage_with_source(
                 input_tokens: input,
                 output_tokens: output,
                 cached_tokens: cached,
+                cache_write_tokens: cache_write,
                 reasoning_tokens: reasoning,
                 total_tokens: total,
                 cost,

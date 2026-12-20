@@ -1270,7 +1270,10 @@ impl ChatStore {
             VALUES (?, ?, ?, ?, ?, ?, ?, 0, 'build')
             ON CONFLICT(id) DO UPDATE SET
                 workspace_path = excluded.workspace_path,
-                model = excluded.model,
+                model = CASE
+                    WHEN chats.model IS NULL OR trim(chats.model) = '' THEN excluded.model
+                    ELSE chats.model
+                END,
                 updated_at = excluded.updated_at
             "#,
         )
@@ -4608,6 +4611,34 @@ mod tests {
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0]["content"], "old");
         assert_eq!(entries[1]["content"], "after");
+    }
+
+    #[tokio::test]
+    async fn ensure_chat_preserves_an_existing_canonical_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChatStore::open(dir.path()).await.unwrap();
+        store
+            .ensure_chat(
+                "chat-model",
+                "ws",
+                dir.path().to_string_lossy().as_ref(),
+                "opencode/mock",
+                "Hello",
+            )
+            .await
+            .unwrap();
+        store
+            .ensure_chat(
+                "chat-model",
+                "ws",
+                dir.path().to_string_lossy().as_ref(),
+                "mock",
+                "Hello again",
+            )
+            .await
+            .unwrap();
+        let chat = store.get_chat("chat-model").await.unwrap().unwrap();
+        assert_eq!(chat["model"], "opencode/mock");
     }
 
     #[tokio::test]

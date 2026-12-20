@@ -2660,6 +2660,10 @@ fn parse_usage(usage: &Value) -> Usage {
         .pointer("/input_tokens_details/cached_tokens")
         .and_then(Value::as_u64)
         .unwrap_or(0);
+    let cache_write_tokens = usage
+        .pointer("/input_tokens_details/cache_write_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     let output_tokens = usage
         .get("output_tokens")
         .and_then(Value::as_u64)
@@ -2668,22 +2672,20 @@ fn parse_usage(usage: &Value) -> Usage {
         .pointer("/output_tokens_details/reasoning_tokens")
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    let cost = usage
-        .get("cost")
-        .or_else(|| usage.get("total_cost"))
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0);
+    let provider_cost = crate::usage_provider_cost(usage);
     Usage {
         context_tokens: None,
         input_tokens,
         cached_tokens,
+        cache_write_tokens,
         output_tokens,
         reasoning_tokens,
         total_tokens: usage
             .get("total_tokens")
             .and_then(Value::as_u64)
             .unwrap_or(input_tokens.saturating_add(output_tokens)),
-        cost,
+        cost: provider_cost.unwrap_or(0.0),
+        cost_from_provider: provider_cost.is_some(),
         cache_ttl: crate::usage_cache_ttl(usage),
     }
 }

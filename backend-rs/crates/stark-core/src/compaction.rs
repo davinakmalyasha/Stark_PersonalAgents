@@ -943,12 +943,15 @@ enum AiKind {
 }
 
 fn tokens_from_usage(usage: &Usage) -> Tokens {
-    Tokens::from_provider(
-        usage.input_tokens,
-        usage.cached_tokens,
-        usage.output_tokens,
-        usage.reasoning_tokens,
-    )
+    let billed = crate::session_usage::billed_tokens(usage);
+    let tokens = billed.context_sized(usage.context_tokens);
+    Tokens {
+        input: tokens.input,
+        cache_read: tokens.cache_read,
+        cache_write: tokens.cache_write,
+        output: tokens.output.saturating_add(tokens.reasoning),
+        reasoning: tokens.reasoning,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3102,6 +3105,7 @@ mod tests {
                     input_tokens: prompt_tokens,
                     output_tokens: 10,
                     cached_tokens: Some(prompt_tokens.saturating_sub(10_000)),
+                    cache_write_tokens: None,
                     reasoning_tokens: Some(0),
                     total_tokens: Some(prompt_tokens + 10),
                     cost: Some(0.0),

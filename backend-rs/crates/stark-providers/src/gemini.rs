@@ -987,19 +987,17 @@ fn parse_usage(usage: &Value) -> Usage {
         .get("totalTokenCount")
         .and_then(Value::as_u64)
         .unwrap_or(input_tokens.saturating_add(output_tokens));
-    let cost = usage
-        .get("cost")
-        .or_else(|| usage.get("total_cost"))
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0);
+    let provider_cost = crate::usage_provider_cost(usage);
     Usage {
         context_tokens: None,
         input_tokens,
         cached_tokens: cached,
+        cache_write_tokens: 0,
         output_tokens,
         reasoning_tokens: thoughts,
         total_tokens,
-        cost,
+        cost: provider_cost.unwrap_or(0.0),
+        cost_from_provider: provider_cost.is_some(),
         cache_ttl: crate::usage_cache_ttl(usage),
     }
 }
@@ -1019,24 +1017,21 @@ fn parse_continued_usage(requests: &[Value]) -> Usage {
     let visible = sum("candidatesTokenCount");
     let thoughts = sum("thoughtsTokenCount");
     let output_tokens = visible.saturating_add(thoughts);
-    let cost: f64 = requests
+    let reported: Vec<f64> = requests
         .iter()
-        .map(|request| {
-            request
-                .get("cost")
-                .or_else(|| request.get("total_cost"))
-                .and_then(Value::as_f64)
-                .unwrap_or(0.0)
-        })
-        .sum();
+        .filter_map(crate::usage_provider_cost)
+        .collect();
+    let cost = reported.iter().sum::<f64>();
     Usage {
         context_tokens: None,
         input_tokens,
         cached_tokens: cached,
+        cache_write_tokens: 0,
         output_tokens,
         reasoning_tokens: thoughts,
         total_tokens: input_tokens.saturating_add(output_tokens),
         cost,
+        cost_from_provider: !reported.is_empty(),
         cache_ttl: None,
     }
 }

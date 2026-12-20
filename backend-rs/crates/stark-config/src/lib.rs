@@ -172,6 +172,50 @@ pub struct ProviderKeysReport {
     pub has_env: bool,
 }
 
+/// One upstream `Model.Cost` price entry (USD per million tokens).
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct ModelCostSpec {
+    /// Context-size tier threshold (`tier: { type: "context", size }`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<ModelCostTierSpec>,
+    pub input: f64,
+    pub output: f64,
+    #[serde(default)]
+    pub cache: ModelCostCacheSpec,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct ModelCostTierSpec {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub size: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct ModelCostCacheSpec {
+    #[serde(default)]
+    pub read: f64,
+    #[serde(default)]
+    pub write: f64,
+}
+
+fn deserialize_model_costs<'de, D>(deserializer: D) -> Result<Vec<ModelCostSpec>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Value::deserialize(deserializer)?;
+    match value {
+        Value::Null => Ok(Vec::new()),
+        Value::Array(items) => items
+            .into_iter()
+            .map(|item| serde_json::from_value(item).map_err(serde::de::Error::custom))
+            .collect(),
+        other => Ok(vec![
+            serde_json::from_value(other).map_err(serde::de::Error::custom)?,
+        ]),
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelSpec {
@@ -216,6 +260,13 @@ pub struct ModelSpec {
     /// `capabilities.input`, e.g. `image`, `audio`, `video`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub input_modalities: Vec<String>,
+    /// Upstream `cost`: one cost object or an array of context-tiered costs.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_model_costs",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub cost: Vec<ModelCostSpec>,
 }
 
 /// One named model variant (upstream `Model.13on` variants).
@@ -341,6 +392,7 @@ impl ProvidersFile {
                             variants: Vec::new(),
                             model_type: None,
                             input_modalities: Vec::new(),
+                            cost: Vec::new(),
                         },
                     ),
                     (
@@ -362,6 +414,7 @@ impl ProvidersFile {
                             variants: Vec::new(),
                             model_type: None,
                             input_modalities: Vec::new(),
+                            cost: Vec::new(),
                         },
                     ),
                     (
@@ -383,6 +436,7 @@ impl ProvidersFile {
                             variants: Vec::new(),
                             model_type: None,
                             input_modalities: Vec::new(),
+                            cost: Vec::new(),
                         },
                     ),
                     (
@@ -401,6 +455,7 @@ impl ProvidersFile {
                             variants: Vec::new(),
                             model_type: None,
                             input_modalities: Vec::new(),
+                            cost: Vec::new(),
                         },
                     ),
                 ]),
@@ -437,6 +492,7 @@ impl ProvidersFile {
                         variants: Vec::new(),
                         model_type: None,
                         input_modalities: Vec::new(),
+                        cost: Vec::new(),
                     },
                 )]),
                 settings: None,
@@ -466,6 +522,7 @@ impl ProvidersFile {
                         variants: Vec::new(),
                         model_type: None,
                         input_modalities: Vec::new(),
+                        cost: Vec::new(),
                     },
                 )]),
                 settings: None,
@@ -495,6 +552,7 @@ impl ProvidersFile {
                         variants: Vec::new(),
                         model_type: None,
                         input_modalities: Vec::new(),
+                        cost: Vec::new(),
                     },
                 )]),
                 settings: None,
@@ -2299,6 +2357,7 @@ fn valid_agent_key(key: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn temp_root() -> (tempfile::TempDir, ConfigStore) {
         let dir = tempfile::tempdir().unwrap();
@@ -2810,5 +2869,47 @@ mod tests {
             store.effective("developer", "workspace").unwrap().provider,
             "openrouter"
         );
+    }
+    #[test]
+    fn model_cost_accepts_single_object_and_array() {
+        let single: ModelSpec = serde_json::from_value(json!({
+            "id": "m1",
+            "cost": {
+                "input": 3.0,
+                "output": 15.0,
+                "cache": {"read": 0.3, "write": 3.75}
+            }
+        }))
+        .unwrap();
+        assert_eq!(single.cost.len(), 1);
+        assert_eq!(single.cost[0].input, 3.0);
+        assert_eq!(single.cost[0].cache.write, 3.75);
+        assert!(single.cost[0].tier.is_none());
+
+        let tiered: ModelSpec = serde_json::from_value(json!({
+            "id": "m2",
+            "cost": [
+                {
+                    "input": 1.0,
+                    "output": 2.0,
+                    "cache": {"read": 0.1, "write": 0.5}
+                },
+                {
+                    "tier": {"type": "context", "size": 200000},
+                    "input": 2.0,
+                    "output": 4.0,
+                    "cache": {"read": 0.2, "write": 1.0}
+                }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(tiered.cost.len(), 2);
+        let tier = tiered.cost[1].tier.as_ref().unwrap();
+        assert_eq!(tier.kind, "context");
+        assert_eq!(tier.size, 200_000);
+        assert!(tiered.cost[0].tier.is_none());
+
+        let defaulted: ModelSpec = serde_json::from_value(json!({"id": "m3"})).unwrap();
+        assert!(defaulted.cost.is_empty());
     }
 }

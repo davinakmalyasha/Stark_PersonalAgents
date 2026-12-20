@@ -182,6 +182,17 @@ pub(crate) async fn run_group_planner(state: ServerState, groups: GroupStore, pr
     match result {
         Ok(Ok(completion)) => {
             let usage = completion.usage;
+            let costs = stark_core::session_usage::resolve_model_costs_for(
+                &state.harness_root,
+                &agent.provider,
+                &agent.model,
+                None,
+            );
+            let recorded = stark_core::session_usage::record(&usage, &costs);
+            let tokens = recorded.tokens;
+            let input_tokens = tokens.prompt() as i64;
+            let output_tokens = tokens.output.saturating_add(tokens.reasoning) as i64;
+            let cost_usd = recorded.cost;
             let parsed = extract_json_object(&completion.text);
             let applied = match parsed {
                 Some(plan) => groups.apply_plan(&project_id, &plan).await,
@@ -194,9 +205,9 @@ pub(crate) async fn run_group_planner(state: ServerState, groups: GroupStore, pr
                             &project_id,
                             &run_id,
                             "complete",
-                            usage.input_tokens as i64,
-                            usage.output_tokens as i64,
-                            usage.cost,
+                            input_tokens,
+                            output_tokens,
+                            cost_usd,
                             Some(&completion.text),
                             None,
                         )
@@ -208,9 +219,9 @@ pub(crate) async fn run_group_planner(state: ServerState, groups: GroupStore, pr
                             &project_id,
                             &run_id,
                             "failed",
-                            usage.input_tokens as i64,
-                            usage.output_tokens as i64,
-                            usage.cost,
+                            input_tokens,
+                            output_tokens,
+                            cost_usd,
                             Some(&completion.text),
                             Some(&error),
                         )

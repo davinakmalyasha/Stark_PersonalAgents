@@ -49,14 +49,21 @@ impl Tokens {
             reasoning: self.reasoning + other.reasoning,
         }
     }
-    /// From a provider usage report, where `input_tokens` includes cached
-    /// tokens (OpenAI `prompt_tokens` semantics).
-    pub fn from_provider(input: u64, cached: u64, output: u64, reasoning: u64) -> Self {
+    /// From a provider usage report, where `input_tokens` includes cache reads
+    /// and writes (OpenAI `prompt_tokens` semantics).
+    pub fn from_provider(
+        input: u64,
+        cached: u64,
+        cache_write: u64,
+        output: u64,
+        reasoning: u64,
+    ) -> Self {
         let cached = cached.min(input);
+        let cache_write = cache_write.min(input.saturating_sub(cached));
         Self {
-            input: input - cached,
+            input: input.saturating_sub(cached).saturating_sub(cache_write),
             cache_read: cached,
-            cache_write: 0,
+            cache_write,
             output,
             reasoning,
         }
@@ -65,6 +72,7 @@ impl Tokens {
         Self::from_provider(
             payload.input_tokens,
             payload.cached_tokens.unwrap_or(0),
+            payload.cache_write_tokens.unwrap_or(0),
             payload.output_tokens,
             payload.reasoning_tokens.unwrap_or(0),
         )
@@ -2001,6 +2009,7 @@ mod tests {
                     input_tokens: 100,
                     output_tokens: 10,
                     cached_tokens: Some(40),
+                    cache_write_tokens: Some(10),
                     reasoning_tokens: Some(5),
                     total_tokens: None,
                     cost: None,
@@ -2019,8 +2028,9 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].output.as_deref(), Some("result"));
         let tokens = tokens.expect("usage attached");
-        assert_eq!(tokens.input, 60);
+        assert_eq!(tokens.input, 50);
         assert_eq!(tokens.cache_read, 40);
+        assert_eq!(tokens.cache_write, 10);
         assert_eq!(tokens.prompt_tokens(), 100);
         // Provider lowering pairs the output.
         let messages = to_llm_messages(&entries);

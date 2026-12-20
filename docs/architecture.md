@@ -376,6 +376,15 @@ options and `toolChoice` lower from model native settings (`topP` and
 `none` omitting the choice while keeping tools). Explicit cache
 hints/declared target opt-ins remain unrepresented.
 Unknown kinds are reported as config issues and fall back to OpenAI Chat.
+Failed provider responses honor an explicit `x-should-retry` header over the
+status-based retry class (and return the first failure without internal retry
+when it says false). Provider usage preserves separate cache-read and
+cache-write input tokens; session accounting treats a provider-reported cost
+(including zero) as authoritative, otherwise prices the billed token breakdown
+from model `cost` entries (single or context-tiered arrays) or `STARK_PRICING_*`
+overrides, and stores context-sized tokens scaled to Anthropic's answering
+`contextTokens` for step, title and generate usage records (compaction reuses
+the same context-sized breakdown).
 
 `ImagePart` carries an optional declared `mime_type` (persisted in history,
 rollout and run-image payloads) that overrides a data URL's prefix and types

@@ -87,6 +87,8 @@ pub struct ModelInfoLite {
     pub native_options: Option<Value>,
     /// Resolved `settings.compaction.type` (provider -> model -> variant).
     pub compaction: Option<String>,
+    /// Upstream catalog/model-config pricing entries.
+    pub cost: Vec<stark_config::ModelCostSpec>,
 }
 
 /// Provider connection settings that live on provider config rather than in
@@ -219,6 +221,7 @@ pub fn resolve_model_info(harness_root: &Path, parts: &ModelRefParts) -> ModelIn
                     cache_warming: cache.and_then(|value| value.get("warming")).cloned(),
                     native_options: model_native_options(model, parts.variant.as_deref()),
                     compaction,
+                    cost: model.cost.clone(),
                 };
             }
         }

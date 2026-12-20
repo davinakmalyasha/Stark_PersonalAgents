@@ -3390,10 +3390,12 @@ fn parse_usage(usage: &Value) -> Usage {
         context_tokens: None,
         input_tokens,
         cached_tokens: cache_read,
+        cache_write_tokens: cache_write,
         output_tokens,
         reasoning_tokens: 0,
         total_tokens,
         cost: 0.0,
+        cost_from_provider: false,
         cache_ttl: None,
     }
 }
@@ -4423,10 +4425,12 @@ mod tests {
                     context_tokens: None,
                     input_tokens: 5,
                     cached_tokens: 0,
+                    cache_write_tokens: 0,
                     output_tokens: 2,
                     reasoning_tokens: 0,
                     total_tokens: 7,
                     cost: 0.0,
+                    cost_from_provider: false,
                     cache_ttl: None,
                 }),
                 ProviderEvent::Done {

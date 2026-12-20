@@ -1031,6 +1031,10 @@ pub struct Usage {
     pub input_tokens: u64,
     #[serde(default)]
     pub cached_tokens: u64,
+    /// Input tokens written to the provider's prompt cache (upstream
+    /// `Usage.cacheWriteInputTokens`).
+    #[serde(default)]
+    pub cache_write_tokens: u64,
     #[serde(default)]
     pub output_tokens: u64,
     #[serde(default)]
@@ -1039,6 +1043,10 @@ pub struct Usage {
     pub total_tokens: u64,
     #[serde(default)]
     pub cost: f64,
+    /// True when `cost` came from the provider (including an authoritative
+    /// zero), rather than from catalog pricing.
+    #[serde(default)]
+    pub cost_from_provider: bool,
     /// Provider-reported lifetime of new cache writes (Anthropic
     /// `cache_creation` or OpenAI `cache_write_tokens_details`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1051,6 +1059,8 @@ pub struct ModelPricing {
     pub input: f64,
     /// USD per million cached input tokens.
     pub cached_input: f64,
+    /// USD per million cache-write input tokens.
+    pub cache_write_input: f64,
     /// USD per million output tokens.
     pub output: f64,
 }
@@ -1058,9 +1068,16 @@ pub struct ModelPricing {
 impl ModelPricing {
     pub fn cost(&self, usage: &Usage) -> f64 {
         let cached = usage.cached_tokens.min(usage.input_tokens);
-        let miss = usage.input_tokens.saturating_sub(cached);
+        let cache_write = usage
+            .cache_write_tokens
+            .min(usage.input_tokens.saturating_sub(cached));
+        let miss = usage
+            .input_tokens
+            .saturating_sub(cached)
+            .saturating_sub(cache_write);
         (miss as f64 * self.input
             + cached as f64 * self.cached_input
+            + cache_write as f64 * self.cache_write_input
             + usage.output_tokens as f64 * self.output)
             / 1_000_000.0
     }
@@ -1090,6 +1107,7 @@ pub fn pricing_for(model: &str) -> ModelPricing {
     ModelPricing {
         input: price("INPUT"),
         cached_input: price("CACHED_INPUT"),
+        cache_write_input: price("CACHE_WRITE"),
         output: price("OUTPUT"),
     }
 }
@@ -4372,20 +4390,42 @@ pub fn parse_sse_data(data: &str) -> Result<Vec<ProviderEvent>, ProviderError> {
     Ok(out)
 }
 
+/// A valid provider-reported cost: finite and non-negative (upstream
+/// `reportedBilling`; `0` is authoritative).
+pub(crate) fn usage_provider_cost(value: &Value) -> Option<f64> {
+    value
+        .get("cost")
+        .or_else(|| value.get("total_cost"))
+        .and_then(Value::as_f64)
+        .filter(|cost| cost.is_finite() && *cost >= 0.0)
+}
+
 fn parse_usage(value: &Value) -> Usage {
     let input_tokens = value
         .get("prompt_tokens")
         .or_else(|| value.get("input_tokens"))
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    let output_tokens = value
+    let completion_tokens = value
         .get("completion_tokens")
         .or_else(|| value.get("output_tokens"))
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    let cached_tokens = value
-        .pointer("/prompt_tokens_details/cached_tokens")
+    let details = value.get("prompt_tokens_details");
+    let cached_tokens = details
+        .and_then(|details| details.get("cached_tokens"))
+        .or_else(|| value.get("prompt_cache_hit_tokens"))
         .or_else(|| value.get("cached_tokens"))
+        .or_else(|| value.get("cache_read_input_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cache_write_tokens = details
+        .and_then(|details| {
+            details
+                .get("cache_write_tokens")
+                .or_else(|| details.get("cache_creation_input_tokens"))
+        })
+        .or_else(|| value.get("cache_created_input_tokens"))
         .and_then(Value::as_u64)
         .unwrap_or(0);
     let reasoning_tokens = value
@@ -4393,22 +4433,29 @@ fn parse_usage(value: &Value) -> Usage {
         .or_else(|| value.get("reasoning_tokens"))
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    let cost = value
-        .get("cost")
-        .or_else(|| value.get("total_cost"))
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0);
+    let reported_total = value.get("total_tokens").and_then(Value::as_u64);
+    // Copilot's Gemini counts reasoning beside completion; the total tells which.
+    let output_tokens = if reported_total
+        == Some(
+            input_tokens
+                .saturating_add(completion_tokens)
+                .saturating_add(reasoning_tokens),
+        ) {
+        completion_tokens.saturating_add(reasoning_tokens)
+    } else {
+        completion_tokens
+    };
+    let provider_cost = usage_provider_cost(value);
     Usage {
         context_tokens: None,
         input_tokens,
         cached_tokens,
+        cache_write_tokens,
         output_tokens,
         reasoning_tokens,
-        total_tokens: value
-            .get("total_tokens")
-            .and_then(Value::as_u64)
-            .unwrap_or(input_tokens + output_tokens),
-        cost,
+        total_tokens: reported_total.unwrap_or(input_tokens.saturating_add(output_tokens)),
+        cost: provider_cost.unwrap_or(0.0),
+        cost_from_provider: provider_cost.is_some(),
         cache_ttl: usage_cache_ttl(value),
     }
 }
@@ -4648,6 +4695,7 @@ mod tests {
         let pricing = ModelPricing {
             input: 1.0,
             cached_input: 0.1,
+            cache_write_input: 0.0,
             output: 2.0,
         };
         let cost = pricing.cost(&usage);
@@ -6749,5 +6797,56 @@ x"
                 .contains("does not support media type text/plain"),
             "{unsupported}"
         );
+    }
+    #[test]
+    fn parses_cache_write_zero_provider_cost_and_authoritative_zero() {
+        let usage = parse_usage(&json!({
+            "prompt_tokens": 100,
+            "completion_tokens": 20,
+            "total_tokens": 120,
+            "prompt_tokens_details": {
+                "cached_tokens": 80,
+                "cache_write_tokens": 10
+            },
+            "completion_tokens_details": {"reasoning_tokens": 5},
+            "cost": 0
+        }));
+        assert_eq!(usage.input_tokens, 100);
+        assert_eq!(usage.cached_tokens, 80);
+        assert_eq!(usage.cache_write_tokens, 10);
+        assert_eq!(usage.output_tokens, 20);
+        assert_eq!(usage.reasoning_tokens, 5);
+        assert_eq!(usage.cost, 0.0);
+        assert!(usage.cost_from_provider);
+        let pricing = ModelPricing {
+            input: 1.0,
+            cached_input: 0.1,
+            cache_write_input: 0.5,
+            output: 2.0,
+        };
+        // fresh 10*1 + cache read 80*0.1 + write 10*0.5 + output 20*2 = 63 millionths
+        assert!((pricing.cost(&usage) - 0.000063).abs() < 1e-9);
+
+        let fallbacks = parse_usage(&json!({
+            "prompt_tokens": 10,
+            "completion_tokens": 2,
+            "total_tokens": 12,
+            "prompt_cache_hit_tokens": 4,
+            "cache_created_input_tokens": 1,
+            "reasoning_tokens": 1
+        }));
+        assert_eq!(fallbacks.cached_tokens, 4);
+        assert_eq!(fallbacks.cache_write_tokens, 1);
+        assert_eq!(fallbacks.reasoning_tokens, 1);
+        assert!(!fallbacks.cost_from_provider);
+        assert_eq!(fallbacks.cost, 0.0);
+
+        let copilot = parse_usage(&json!({
+            "prompt_tokens": 3,
+            "completion_tokens": 2,
+            "reasoning_tokens": 1,
+            "total_tokens": 6
+        }));
+        assert_eq!(copilot.output_tokens, 3);
     }
 }

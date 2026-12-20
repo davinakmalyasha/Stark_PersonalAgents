@@ -12,7 +12,6 @@ use stark_contract::{AppState, RunInput, ServerEvent};
 use stark_providers::{
     ChatCompaction, ChatMessage, EventStream, HostedToolResult, ImagePart, NativeContent, Provider,
     ProviderConfig, ProviderError, ProviderEvent, ProviderSession, ReasoningPart, ToolCall,
-    pricing_for,
 };
 use stark_store::{AgentStore, ChatStore, StoreError};
 use stark_tools::{Checkpoint, QuestionBroker, ToolContext, ToolOutcome};
@@ -32,6 +31,7 @@ pub mod console;
 pub mod context;
 pub mod context_usage;
 pub mod form_service;
+pub mod session_usage;
 pub use form_service::{FormCreateInput, FormError, FormInfo, FormService, FormState};
 pub mod permission_service;
 pub use permission_service::{PermissionRequest, PermissionRule, PermissionService};
@@ -627,27 +627,36 @@ fn tool_error_type(class: Option<&stark_tools::ToolErrorClass>) -> &'static str 
 
 /// Session-cumulative usage totals seeded from durable usage
 /// records (upstream projector sums), as
-/// (input-miss, visible-output, reasoning, cache-read, cost).
-fn seed_usage_totals(store: &ChatStore, chat_id: &str) -> (u64, u64, u64, u64, f64) {
+/// (input-miss, visible-output, reasoning, cache-read, cache-write, cost).
+fn seed_usage_totals(store: &ChatStore, chat_id: &str) -> (u64, u64, u64, u64, u64, f64) {
     let mut miss = 0u64;
     let mut visible = 0u64;
     let mut reasoning = 0u64;
     let mut cache_read = 0u64;
+    let mut cache_write = 0u64;
     let mut cost = 0f64;
     if let Some(path) = stark_store::rollout::find_rollout(store.harness_root(), chat_id) {
         for line in stark_store::rollout::read_rollout(&path) {
             if let stark_store::rollout::RolloutItem::TokenUsageRecord { payload } = line.item {
                 let cached = payload.cached_tokens.unwrap_or(0).min(payload.input_tokens);
-                miss += payload.input_tokens - cached;
+                let wrote = payload
+                    .cache_write_tokens
+                    .unwrap_or(0)
+                    .min(payload.input_tokens.saturating_sub(cached));
+                miss += payload
+                    .input_tokens
+                    .saturating_sub(cached)
+                    .saturating_sub(wrote);
                 let step_reasoning = payload.reasoning_tokens.unwrap_or(0);
                 reasoning += step_reasoning;
                 visible += payload.output_tokens.saturating_sub(step_reasoning);
                 cache_read += cached;
+                cache_write += wrote;
                 cost += payload.cost.unwrap_or(0.0);
             }
         }
     }
-    (miss, visible, reasoning, cache_read, cost)
+    (miss, visible, reasoning, cache_read, cache_write, cost)
 }
 
 /// Truncates to upstream's 100-char title cap (char-based;
@@ -745,21 +754,23 @@ pub fn spawn_title_generation(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn record_title_usage(
     store: &ChatStore,
     chat_id: &str,
     workspace_id: &str,
     workspace_path: &Path,
     model: &str,
+    provider_mode: &str,
     usage: &stark_providers::Usage,
 ) {
-    let cached = usage.cached_tokens.min(usage.input_tokens);
-    let pricing = pricing_for(model);
-    let cost = if usage.cost > 0.0 {
-        usage.cost
-    } else {
-        pricing.cost(usage)
-    };
+    let costs = session_usage::resolve_model_costs(store.harness_root(), model, provider_mode);
+    let recorded = session_usage::record(usage, &costs);
+    let tokens = recorded.tokens;
+    let input = tokens.prompt();
+    let output = tokens.output.saturating_add(tokens.reasoning);
+    let total = tokens.total();
+    let cost = recorded.cost;
     match stark_store::rollout::RolloutWriter::open(
         store.harness_root(),
         chat_id,
@@ -774,11 +785,12 @@ async fn record_title_usage(
                 store,
                 &mut writer,
                 chat_id,
-                usage.input_tokens,
-                usage.output_tokens,
-                Some(cached),
-                Some(usage.reasoning_tokens),
-                Some(usage.total_tokens),
+                input,
+                output,
+                Some(tokens.cache_read),
+                Some(tokens.cache_write),
+                Some(tokens.reasoning),
+                Some(total),
                 Some(cost),
                 Some("title"),
             )
@@ -787,11 +799,12 @@ async fn record_title_usage(
         Err(stark_store::StoreError::Locked(_)) => {
             let item = stark_store::rollout::RolloutItem::TokenUsageRecord {
                 payload: stark_store::rollout::TokenUsagePayload {
-                    input_tokens: usage.input_tokens,
-                    output_tokens: usage.output_tokens,
-                    cached_tokens: Some(cached),
-                    reasoning_tokens: Some(usage.reasoning_tokens),
-                    total_tokens: Some(usage.total_tokens),
+                    input_tokens: input,
+                    output_tokens: output,
+                    cached_tokens: Some(tokens.cache_read),
+                    cache_write_tokens: Some(tokens.cache_write),
+                    reasoning_tokens: Some(tokens.reasoning),
+                    total_tokens: Some(total),
                     cost: Some(cost),
                     source: Some("title".to_string()),
                 },
@@ -898,7 +911,16 @@ async fn title_attempt(
     // usage actually accumulated before the failure.
     if usage.is_some() || !failed {
         let usage = usage.unwrap_or_default();
-        record_title_usage(store, chat_id, workspace_id, workspace_path, model, &usage).await;
+        record_title_usage(
+            store,
+            chat_id,
+            workspace_id,
+            workspace_path,
+            model,
+            &provider.config().mode,
+            &usage,
+        )
+        .await;
     }
     if failed {
         return None;
@@ -1393,7 +1415,7 @@ impl RunContext {
         finish_raw: Option<&str>,
         tokens: Option<&crate::history::Tokens>,
         cost: f64,
-        totals: &(u64, u64, u64, u64, f64),
+        totals: &(u64, u64, u64, u64, u64, f64),
         emitted: &mut bool,
     ) {
         if *emitted {
@@ -1412,12 +1434,12 @@ impl RunContext {
             "session.usage.updated",
             json!({
                 "sessionID": self.chat_id,
-                "cost": totals.4,
+                "cost": totals.5,
                 "tokens": {
                     "input": totals.0,
                     "output": totals.1,
                     "reasoning": totals.2,
-                    "cache": {"read": totals.3, "write": 0},
+                    "cache": {"read": totals.3, "write": totals.4},
                 },
             }),
         );
@@ -2741,6 +2763,19 @@ async fn run_agent_inner(
     let text_verbosity: Option<String> = plugins::verbosity_for(&model_info).map(str::to_string);
     let native_options = model_info.native_options.clone();
     let cache_ttl = model_info.cache_ttl.clone();
+    let model_costs = if model_info.cost.is_empty() {
+        session_usage::resolve_model_costs(
+            ctx.store.harness_root(),
+            &ctx.model,
+            ctx.provider.config().mode.trim(),
+        )
+    } else {
+        model_info
+            .cost
+            .iter()
+            .map(session_usage::ModelCost::from_spec)
+            .collect()
+    };
     // Goal plugin startup sweep: pause goals an earlier process left
     // active (idempotent; only writes on boot mismatch).
     plugins::goal_boot_sweep(&ctx.store).await;
@@ -3549,41 +3584,43 @@ async fn run_agent_inner(
                     parts.end_reasoning(&ctx, &step_message_id, native, final_text, &mut reasoning);
                 }
                 Ok(ProviderEvent::Usage(usage)) => {
-                    let cached = usage.cached_tokens.min(usage.input_tokens);
-                    let miss = usage.input_tokens.saturating_sub(cached);
+                    let recorded = session_usage::record(&usage, &model_costs);
+                    let tokens = recorded.tokens;
+                    let cached = tokens.cache_read;
+                    let cache_write = tokens.cache_write;
+                    let input = tokens.prompt();
+                    let output = tokens.output.saturating_add(tokens.reasoning);
+                    let miss = input.saturating_sub(cached);
+                    let total = tokens.total();
+                    let cost = recorded.cost;
                     step_assistant_open = false;
                     step_cache_ttl = usage.cache_ttl.clone();
-                    step_tokens = Some(crate::history::Tokens::from_provider(
-                        usage.input_tokens,
-                        usage.cached_tokens,
-                        usage.output_tokens,
-                        usage.reasoning_tokens,
-                    ));
-                    state.context_tokens = usage.input_tokens + usage.output_tokens;
-                    let pricing = pricing_for(&ctx.model);
-                    let cost = if usage.cost > 0.0 {
-                        usage.cost
-                    } else {
-                        pricing.cost(&usage)
-                    };
-                    state.token_usage.total_input_tokens += usage.input_tokens;
-                    state.token_usage.total_output_tokens += usage.output_tokens;
+                    step_tokens = Some(crate::history::Tokens {
+                        input: tokens.input,
+                        cache_read: cached,
+                        cache_write,
+                        output,
+                        reasoning: tokens.reasoning,
+                    });
+                    state.context_tokens = input.saturating_add(output);
+                    state.token_usage.total_input_tokens += input;
+                    state.token_usage.total_output_tokens += output;
                     state.token_usage.total_cache_hit_tokens += cached;
                     state.token_usage.total_cache_miss_tokens += miss;
                     state.token_usage.total_cost += cost;
                     let call = json!({
                         "agent": "Supervisor",
                         "model": ctx.model,
-                        "input": usage.input_tokens,
-                        "output": usage.output_tokens,
+                        "input": input,
+                        "output": output,
                         "cache_hits": cached,
                         "cache_misses": miss,
-                        "input_tokens": usage.input_tokens,
+                        "input_tokens": input,
                         "cached_tokens": cached,
                         "cache_miss_tokens": miss,
-                        "output_tokens": usage.output_tokens,
-                        "reasoning_tokens": usage.reasoning_tokens,
-                        "total_tokens": usage.total_tokens,
+                        "output_tokens": output,
+                        "reasoning_tokens": tokens.reasoning,
+                        "total_tokens": total,
                         "cost": cost,
                         "timestamp": chrono::Utc::now().to_rfc3339(),
                         "where": agent_label,
@@ -3598,21 +3635,23 @@ async fn run_agent_inner(
                             &ctx.store,
                             writer,
                             &ctx.chat_id,
-                            usage.input_tokens,
-                            usage.output_tokens,
+                            input,
+                            output,
                             Some(cached),
-                            Some(usage.reasoning_tokens),
-                            Some(usage.total_tokens),
+                            Some(cache_write),
+                            Some(tokens.reasoning),
+                            Some(total),
                             Some(cost),
                         )
                         .await;
                     }
                     step_cost += cost;
-                    usage_totals.0 += miss;
-                    usage_totals.1 += usage.output_tokens.saturating_sub(usage.reasoning_tokens);
-                    usage_totals.2 += usage.reasoning_tokens;
+                    usage_totals.0 += tokens.input;
+                    usage_totals.1 += tokens.output;
+                    usage_totals.2 += tokens.reasoning;
                     usage_totals.3 += cached;
-                    usage_totals.4 += cost;
+                    usage_totals.4 += cache_write;
+                    usage_totals.5 += cost;
                 }
                 Ok(ProviderEvent::CustomTool {
                     index,
@@ -6442,7 +6481,7 @@ fn running_compaction_payload(
 fn compaction_tokens_json(spent: &crate::history::Tokens) -> Value {
     json!({
         "input": spent.input,
-        "output": spent.output,
+        "output": spent.output.saturating_sub(spent.reasoning),
         "reasoning": spent.reasoning,
         "cache": {"read": spent.cache_read, "write": spent.cache_write},
     })
@@ -6603,7 +6642,7 @@ async fn publish_compaction_completed(
                 "output_tokens": event_output,
                 "tokens": {
                     "input": spent.input,
-                    "output": spent.output,
+                    "output": spent.output.saturating_sub(spent.reasoning),
                     "reasoning": spent.reasoning,
                     "cache": { "read": spent.cache_read, "write": spent.cache_write },
                 },
@@ -7965,7 +8004,7 @@ return await tools.read({ file_path: "a.txt" })"#;
             json!({"choices":[{"delta":{"content":"Hel"}}]}),
             json!({"choices":[{"delta":{"reasoning_content":"more "}}]}),
             json!({"choices":[{"delta":{"content":"lo"}}]}),
-            json!({"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15,"prompt_tokens_details":{"cached_tokens":3},"completion_tokens_details":{"reasoning_tokens":2}}}),
+            json!({"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":5,"total_tokens":17,"prompt_tokens_details":{"cached_tokens":3,"cache_write_tokens":2},"completion_tokens_details":{"reasoning_tokens":2}}}),
             json!({"choices":[{"delta":{},"finish_reason":"stop"}]}),
         ] {
             body.push_str("data: ");
@@ -8883,6 +8922,7 @@ return await tools.read({ file_path: "a.txt" })"#;
         assert_eq!(ended.data["tokens"]["output"], 3);
         assert_eq!(ended.data["tokens"]["reasoning"], 2);
         assert_eq!(ended.data["tokens"]["cache"]["read"], 3);
+        assert_eq!(ended.data["tokens"]["cache"]["write"], 2);
         assert!(ended.data["cost"].as_f64().is_some());
         let usage_updated = canonical
             .iter()
@@ -8890,6 +8930,8 @@ return await tools.read({ file_path: "a.txt" })"#;
             .expect("usage.updated emitted");
         assert_eq!(usage_updated.data["tokens"]["input"], 7);
         assert_eq!(usage_updated.data["tokens"]["reasoning"], 2);
+        assert_eq!(usage_updated.data["tokens"]["cache"]["read"], 3);
+        assert_eq!(usage_updated.data["tokens"]["cache"]["write"], 2);
 
         // The minted id lands on the durable assistant record.
         let harness = store.harness_root().to_path_buf();
@@ -8917,6 +8959,21 @@ return await tools.read({ file_path: "a.txt" })"#;
                 .any(|id| id.as_deref() == Some(step_id)),
             "{assistant_ids:?}"
         );
+        let usage_payload = lines
+            .iter()
+            .find_map(|line| match &line.item {
+                stark_store::rollout::RolloutItem::TokenUsageRecord { payload } => {
+                    Some(payload.clone())
+                }
+                _ => None,
+            })
+            .expect("usage record persisted");
+        // Storage keeps inclusive prompt/output and explicit cache breakdown.
+        assert_eq!(usage_payload.input_tokens, 12);
+        assert_eq!(usage_payload.cached_tokens, Some(3));
+        assert_eq!(usage_payload.cache_write_tokens, Some(2));
+        assert_eq!(usage_payload.output_tokens, 5);
+        assert_eq!(usage_payload.reasoning_tokens, Some(2));
         // The inbox/message id is also the canonical rollout user id so
         // workspace history rows keep their rewind/delivery identity.
         let chat = store

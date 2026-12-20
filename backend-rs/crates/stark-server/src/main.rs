@@ -4510,7 +4510,13 @@ fn rollout_event(line: &stark_store::rollout::RolloutLine) -> (&'static str, Str
         },
         RolloutItem::TokenUsageRecord { payload } => (
             "delta",
-            json!({"kind": "usage", "input": payload.input_tokens, "output": payload.output_tokens}).to_string(),
+            json!({
+                "kind": "usage",
+                "input": payload.input_tokens,
+                "output": payload.output_tokens,
+                "cache": {"read": payload.cached_tokens.unwrap_or(0), "write": payload.cache_write_tokens.unwrap_or(0)},
+            })
+            .to_string(),
         ),
         RolloutItem::Compacted { payload } => match payload.status.as_str() {
             "running" => (
@@ -4529,10 +4535,11 @@ fn rollout_event(line: &stark_store::rollout::RolloutLine) -> (&'static str, Str
                     || payload.cache_read_tokens.is_some()
                     || payload.cache_write_tokens.is_some()
                 {
+                    let reasoning = payload.reasoning_tokens.unwrap_or(0);
                     data["tokens"] = json!({
                         "input": payload.input_tokens.unwrap_or(0),
-                        "output": payload.output_tokens.unwrap_or(0),
-                        "reasoning": payload.reasoning_tokens.unwrap_or(0),
+                        "output": payload.output_tokens.unwrap_or(0).saturating_sub(reasoning),
+                        "reasoning": reasoning,
                         "cache": {
                             "read": payload.cache_read_tokens.unwrap_or(0),
                             "write": payload.cache_write_tokens.unwrap_or(0),
@@ -4562,10 +4569,11 @@ fn rollout_event(line: &stark_store::rollout::RolloutLine) -> (&'static str, Str
                     || payload.cache_read_tokens.is_some()
                     || payload.cache_write_tokens.is_some()
                 {
+                    let reasoning = payload.reasoning_tokens.unwrap_or(0);
                     data["tokens"] = json!({
                         "input": payload.input_tokens.unwrap_or(0),
-                        "output": payload.output_tokens.unwrap_or(0),
-                        "reasoning": payload.reasoning_tokens.unwrap_or(0),
+                        "output": payload.output_tokens.unwrap_or(0).saturating_sub(reasoning),
+                        "reasoning": reasoning,
                         "cache": {
                             "read": payload.cache_read_tokens.unwrap_or(0),
                             "write": payload.cache_write_tokens.unwrap_or(0),
@@ -5166,9 +5174,9 @@ struct CanonicalLogState {
     last_model: Option<Value>,
     pending_reasoning: Vec<Value>,
     emitted_steps: std::collections::HashSet<String>,
-    usage_queue: std::collections::VecDeque<(u64, u64, u64, u64, f64)>,
+    usage_queue: std::collections::VecDeque<(u64, u64, u64, u64, u64, f64)>,
     in_compaction: bool,
-    compaction_usage: Option<(u64, u64, u64, u64, f64)>,
+    compaction_usage: Option<(u64, u64, u64, u64, u64, f64)>,
     pending_ended: Option<(u64, i64, String, u32, Value)>,
 }
 
@@ -5185,7 +5193,7 @@ fn canonical_step_for_message(
     agent: Option<&str>,
     model: Option<&Value>,
     prefix_reasoning: Vec<Value>,
-    usage: Option<(u64, u64, u64, u64, f64)>,
+    usage: Option<(u64, u64, u64, u64, u64, f64)>,
 ) -> Vec<(String, u32, Value)> {
     let mut events: Vec<(String, u32, Value)> = Vec::new();
     let message_id = message["id"].as_str().unwrap_or_default().to_string();
@@ -5306,31 +5314,30 @@ fn canonical_step_for_message(
     }
     let (finish, raw_finish) = canonical_finish_value(stop_reason);
     let (tokens_json, cost) = match &usage {
-        Some((miss, visible, reasoning, cache_read, usage_cost)) => (
+        Some((miss, visible, reasoning, cache_read, cache_write, usage_cost)) => (
             json!({
                 "input": miss,
                 "output": visible,
                 "reasoning": reasoning,
-                "cache": {"read": cache_read, "write": 0},
+                "cache": {"read": cache_read, "write": cache_write},
             }),
             *usage_cost,
         ),
         None => {
+            // Projected message tokens are already upstream `TokenUsage.Info`
+            // (fresh input, visible output, cache read/write separate).
             let tokens = message.get("tokens").cloned().unwrap_or_else(|| {
                 json!({"input": 0, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}})
             });
-            let reasoning = tokens["reasoning"].as_u64().unwrap_or(0);
-            let cache_read = tokens["cache"]["read"].as_u64().unwrap_or(0);
-            let input_raw = tokens["input"].as_u64().unwrap_or(0);
             (
                 json!({
-                    "input": input_raw.saturating_sub(cache_read),
-                    "output": tokens["output"]
-                        .as_u64()
-                        .unwrap_or(0)
-                        .saturating_sub(reasoning),
-                    "reasoning": reasoning,
-                    "cache": {"read": cache_read, "write": tokens["cache"]["write"].as_u64().unwrap_or(0)},
+                    "input": tokens["input"].as_u64().unwrap_or(0),
+                    "output": tokens["output"].as_u64().unwrap_or(0),
+                    "reasoning": tokens["reasoning"].as_u64().unwrap_or(0),
+                    "cache": {
+                        "read": tokens["cache"]["read"].as_u64().unwrap_or(0),
+                        "write": tokens["cache"]["write"].as_u64().unwrap_or(0),
+                    },
                 }),
                 message["cost"].as_f64().unwrap_or(0.0),
             )
@@ -5549,12 +5556,20 @@ fn canonical_line_events(
         }
         RolloutItem::TokenUsageRecord { payload } => {
             let cached = payload.cached_tokens.unwrap_or(0).min(payload.input_tokens);
+            let cache_write = payload
+                .cache_write_tokens
+                .unwrap_or(0)
+                .min(payload.input_tokens.saturating_sub(cached));
             let reasoning = payload.reasoning_tokens.unwrap_or(0);
             let tuple = (
-                payload.input_tokens - cached,
+                payload
+                    .input_tokens
+                    .saturating_sub(cached)
+                    .saturating_sub(cache_write),
                 payload.output_tokens.saturating_sub(reasoning),
                 reasoning,
                 cached,
+                cache_write,
                 payload.cost.unwrap_or(0.0),
             );
             match payload.source.as_deref() {
@@ -5564,12 +5579,12 @@ fn canonical_line_events(
                         1,
                         json!({
                             "source": source,
-                            "cost": tuple.4,
+                            "cost": tuple.5,
                             "tokens": {
                                 "input": tuple.0,
                                 "output": tuple.1,
                                 "reasoning": tuple.2,
-                                "cache": {"read": tuple.3, "write": 0},
+                                "cache": {"read": tuple.3, "write": tuple.4},
                             },
                         }),
                     )]
@@ -5592,7 +5607,7 @@ fn canonical_line_events(
                     state.compaction_usage = None;
                 }
                 "completed" | "failed" => {
-                    if let Some((miss, visible, reasoning, cache_read, cost)) =
+                    if let Some((miss, visible, reasoning, cache_read, cache_write, cost)) =
                         state.compaction_usage.take()
                     {
                         events.push((
@@ -5605,7 +5620,7 @@ fn canonical_line_events(
                                     "input": miss,
                                     "output": visible,
                                     "reasoning": reasoning,
-                                    "cache": {"read": cache_read, "write": 0},
+                                    "cache": {"read": cache_read, "write": cache_write},
                                 },
                             }),
                         ));
@@ -7109,31 +7124,38 @@ async fn session_stats_handler(
                     }
                 }
                 RolloutItem::TokenUsageRecord { payload } => {
-                    bump(&mut tokens, "input", payload.input_tokens as i64);
-                    bump(&mut tokens, "output", payload.output_tokens as i64);
-                    bump(
-                        &mut tokens,
-                        "reasoning",
-                        payload.reasoning_tokens.unwrap_or(0) as i64,
-                    );
-                    let read = tokens["cache"]["read"].as_i64().unwrap_or(0)
-                        + payload.cached_tokens.unwrap_or(0) as i64;
-                    tokens["cache"]["read"] = json!(read);
+                    let read = payload.cached_tokens.unwrap_or(0).min(payload.input_tokens);
+                    let write = payload
+                        .cache_write_tokens
+                        .unwrap_or(0)
+                        .min(payload.input_tokens.saturating_sub(read));
+                    let input = payload
+                        .input_tokens
+                        .saturating_sub(read)
+                        .saturating_sub(write);
+                    let reasoning = payload.reasoning_tokens.unwrap_or(0);
+                    let output = payload.output_tokens.saturating_sub(reasoning);
+                    bump(&mut tokens, "input", input as i64);
+                    bump(&mut tokens, "output", output as i64);
+                    bump(&mut tokens, "reasoning", reasoning as i64);
+                    tokens["cache"]["read"] =
+                        json!(tokens["cache"]["read"].as_i64().unwrap_or(0) + read as i64);
+                    tokens["cache"]["write"] =
+                        json!(tokens["cache"]["write"].as_i64().unwrap_or(0) + write as i64);
                     let record_cost = payload.cost.unwrap_or(0.0);
                     cost += record_cost;
                     if let Some(key) = &last_model_key
                         && let Some(entry) = models.get_mut(key)
                     {
-                        bump(&mut entry["tokens"], "input", payload.input_tokens as i64);
-                        bump(&mut entry["tokens"], "output", payload.output_tokens as i64);
-                        bump(
-                            &mut entry["tokens"],
-                            "reasoning",
-                            payload.reasoning_tokens.unwrap_or(0) as i64,
+                        bump(&mut entry["tokens"], "input", input as i64);
+                        bump(&mut entry["tokens"], "output", output as i64);
+                        bump(&mut entry["tokens"], "reasoning", reasoning as i64);
+                        entry["tokens"]["cache"]["read"] = json!(
+                            entry["tokens"]["cache"]["read"].as_i64().unwrap_or(0) + read as i64
                         );
-                        let entry_read = entry["tokens"]["cache"]["read"].as_i64().unwrap_or(0)
-                            + payload.cached_tokens.unwrap_or(0) as i64;
-                        entry["tokens"]["cache"]["read"] = json!(entry_read);
+                        entry["tokens"]["cache"]["write"] = json!(
+                            entry["tokens"]["cache"]["write"].as_i64().unwrap_or(0) + write as i64
+                        );
                         entry["cost"] = json!(entry["cost"].as_f64().unwrap_or(0.0) + record_cost);
                     }
                 }
@@ -7807,18 +7829,25 @@ fn session_rollout_usage(harness_root: &std::path::Path, chat_id: &str) -> (Valu
     };
     for line in stark_store::rollout::read_rollout(&path) {
         if let RolloutItem::TokenUsageRecord { payload } = line.item {
-            tokens["input"] =
-                json!(tokens["input"].as_i64().unwrap_or(0) + payload.input_tokens as i64);
-            tokens["output"] =
-                json!(tokens["output"].as_i64().unwrap_or(0) + payload.output_tokens as i64);
-            tokens["reasoning"] = json!(
-                tokens["reasoning"].as_i64().unwrap_or(0)
-                    + payload.reasoning_tokens.unwrap_or(0) as i64
-            );
-            tokens["cache"]["read"] = json!(
-                tokens["cache"]["read"].as_i64().unwrap_or(0)
-                    + payload.cached_tokens.unwrap_or(0) as i64
-            );
+            let read = payload.cached_tokens.unwrap_or(0).min(payload.input_tokens);
+            let write = payload
+                .cache_write_tokens
+                .unwrap_or(0)
+                .min(payload.input_tokens.saturating_sub(read));
+            let input = payload
+                .input_tokens
+                .saturating_sub(read)
+                .saturating_sub(write);
+            let reasoning = payload.reasoning_tokens.unwrap_or(0);
+            let output = payload.output_tokens.saturating_sub(reasoning);
+            tokens["input"] = json!(tokens["input"].as_i64().unwrap_or(0) + input as i64);
+            tokens["output"] = json!(tokens["output"].as_i64().unwrap_or(0) + output as i64);
+            tokens["reasoning"] =
+                json!(tokens["reasoning"].as_i64().unwrap_or(0) + reasoning as i64);
+            tokens["cache"]["read"] =
+                json!(tokens["cache"]["read"].as_i64().unwrap_or(0) + read as i64);
+            tokens["cache"]["write"] =
+                json!(tokens["cache"]["write"].as_i64().unwrap_or(0) + write as i64);
             cost += payload.cost.unwrap_or(0.0);
         }
     }
@@ -9174,11 +9203,22 @@ fn map_rollout_messages_from_lines(
                     // totals-only record: skip message attach
                 } else if let Some(idx) = last_assistant {
                     let message = &mut messages[idx];
+                    let read = payload.cached_tokens.unwrap_or(0).min(payload.input_tokens);
+                    let write = payload
+                        .cache_write_tokens
+                        .unwrap_or(0)
+                        .min(payload.input_tokens.saturating_sub(read));
+                    let input = payload
+                        .input_tokens
+                        .saturating_sub(read)
+                        .saturating_sub(write);
+                    let reasoning = payload.reasoning_tokens.unwrap_or(0);
+                    let output = payload.output_tokens.saturating_sub(reasoning);
                     message["tokens"] = json!({
-                        "input": payload.input_tokens,
-                        "output": payload.output_tokens,
-                        "reasoning": payload.reasoning_tokens.unwrap_or(0),
-                        "cache": {"read": payload.cached_tokens.unwrap_or(0), "write": 0},
+                        "input": input,
+                        "output": output,
+                        "reasoning": reasoning,
+                        "cache": {"read": read, "write": write},
                     });
                     message["cost"] = json!(payload.cost.unwrap_or(0.0));
                 }
@@ -9261,10 +9301,11 @@ fn map_rollout_messages_from_lines(
                         || payload.cache_read_tokens.is_some()
                         || payload.cache_write_tokens.is_some())
                 {
+                    let reasoning = payload.reasoning_tokens.unwrap_or(0);
                     message["tokens"] = json!({
                         "input": payload.input_tokens.unwrap_or(0),
-                        "output": payload.output_tokens.unwrap_or(0),
-                        "reasoning": payload.reasoning_tokens.unwrap_or(0),
+                        "output": payload.output_tokens.unwrap_or(0).saturating_sub(reasoning),
+                        "reasoning": reasoning,
                         "cache": {
                             "read": payload.cache_read_tokens.unwrap_or(0),
                             "write": payload.cache_write_tokens.unwrap_or(0),
@@ -9858,7 +9899,7 @@ fn canonical_to_chat_message(message: &Value) -> Option<Value> {
                     "total_input_tokens": input,
                     "total_output_tokens": number("output"),
                     "total_cache_hit_tokens": cache_read,
-                    "total_cache_miss_tokens": input.saturating_sub(cache_read),
+                    "total_cache_miss_tokens": input,
                     "total_cost": message.get("cost").and_then(Value::as_f64).unwrap_or(0.0),
                 });
             }
@@ -10669,6 +10710,7 @@ async fn session_generate_handler(
         .map(|path| stark_store::rollout::read_rollout(&path))
         .unwrap_or_default();
     let all = stark_core::history::entries_from_rollout(&lines);
+    let session_variant = variant.clone();
     let boundary_model = stark_core::history::ModelRef {
         provider_id: provider_id.clone(),
         id: model_id.clone(),
@@ -10767,25 +10809,35 @@ async fn session_generate_handler(
         Err(error) => return session_generate_unavailable(error.to_string()),
     };
     let usage = completion.usage;
-    let cached = usage.cached_tokens.min(usage.input_tokens);
-    let miss = usage.input_tokens.saturating_sub(cached);
-    let pricing = stark_providers::pricing_for(&model_str);
-    let cost = if usage.cost > 0.0 {
-        usage.cost
-    } else {
-        pricing.cost(&usage)
-    };
+    let costs = stark_core::session_usage::resolve_model_costs_for(
+        &state.harness_root,
+        &provider_id,
+        &model_id,
+        session_variant.as_deref(),
+    );
+    let recorded = stark_core::session_usage::record(&usage, &costs);
+    let tokens = recorded.tokens;
+    let input = tokens.input;
+    let output = tokens.output;
+    let reasoning = tokens.reasoning;
+    let cache_read = tokens.cache_read;
+    let cache_write = tokens.cache_write;
+    let prompt_total = tokens.prompt();
+    let output_raw = output.saturating_add(reasoning);
+    let total = tokens.total();
+    let cost = recorded.cost;
     // Record usage like a run step (upstream `UsageRecorded` ->
     // projector stats), tagged as generate-sourced so projection
     // folds it into totals only, never onto a preceding assistant.
     // History itself is untouched.
     let usage_item = stark_store::rollout::RolloutItem::TokenUsageRecord {
         payload: stark_store::rollout::TokenUsagePayload {
-            input_tokens: usage.input_tokens,
-            output_tokens: usage.output_tokens,
-            cached_tokens: Some(cached),
-            reasoning_tokens: Some(usage.reasoning_tokens),
-            total_tokens: Some(usage.total_tokens),
+            input_tokens: prompt_total,
+            output_tokens: output_raw,
+            cached_tokens: Some(cache_read),
+            cache_write_tokens: Some(cache_write),
+            reasoning_tokens: Some(reasoning),
+            total_tokens: Some(total),
             cost: Some(cost),
             source: Some("generate".to_string()),
         },
@@ -10804,11 +10856,12 @@ async fn session_generate_handler(
                 &state.store,
                 &mut writer,
                 &session_id,
-                usage.input_tokens,
-                usage.output_tokens,
-                Some(cached),
-                Some(usage.reasoning_tokens),
-                Some(usage.total_tokens),
+                prompt_total,
+                output_raw,
+                Some(cache_read),
+                Some(cache_write),
+                Some(reasoning),
+                Some(total),
                 Some(cost),
                 Some("generate"),
             )
@@ -10853,13 +10906,11 @@ async fn session_generate_handler(
         "data": {
             "text": completion.text,
             "tokens": {
-                "input": miss,
+                "input": input,
                 // Upstream reports visible output (excludes reasoning).
-                "output": usage
-                    .output_tokens
-                    .saturating_sub(usage.reasoning_tokens),
-                "reasoning": usage.reasoning_tokens,
-                "cache": {"read": cached, "write": 0},
+                "output": output,
+                "reasoning": reasoning,
+                "cache": {"read": cache_read, "write": cache_write},
             },
             "cost": cost,
         }
@@ -11222,22 +11273,29 @@ async fn session_import_handler(
                     }
                 }
                 if let Some(tokens) = message.get("tokens") {
+                    let cache_read = tokens
+                        .get("cache")
+                        .and_then(|cache| cache.get("read"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let cache_write = tokens
+                        .get("cache")
+                        .and_then(|cache| cache.get("write"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let input = tokens.get("input").and_then(Value::as_u64).unwrap_or(0);
+                    let output = tokens.get("output").and_then(Value::as_u64).unwrap_or(0);
+                    let reasoning = tokens.get("reasoning").and_then(Value::as_u64).unwrap_or(0);
                     let _ = writer
                         .append(RolloutItem::TokenUsageRecord {
                             payload: stark_store::rollout::TokenUsagePayload {
-                                input_tokens: tokens
-                                    .get("input")
-                                    .and_then(Value::as_u64)
-                                    .unwrap_or(0),
-                                output_tokens: tokens
-                                    .get("output")
-                                    .and_then(Value::as_u64)
-                                    .unwrap_or(0),
-                                cached_tokens: tokens
-                                    .get("cache")
-                                    .and_then(|cache| cache.get("read"))
-                                    .and_then(Value::as_u64),
-                                reasoning_tokens: tokens.get("reasoning").and_then(Value::as_u64),
+                                input_tokens: input
+                                    .saturating_add(cache_read)
+                                    .saturating_add(cache_write),
+                                output_tokens: output.saturating_add(reasoning),
+                                cached_tokens: Some(cache_read),
+                                cache_write_tokens: Some(cache_write),
+                                reasoning_tokens: Some(reasoning),
                                 total_tokens: None,
                                 cost: message.get("cost").and_then(Value::as_f64),
                                 source: None,
@@ -11445,6 +11503,13 @@ async fn session_import_handler(
                 }
                 .to_string();
                 let tokens = message.get("tokens");
+                let reasoning_tokens = tokens
+                    .and_then(|tokens| tokens.get("reasoning"))
+                    .and_then(Value::as_u64);
+                let output_tokens = tokens
+                    .and_then(|tokens| tokens.get("output"))
+                    .and_then(Value::as_u64)
+                    .map(|output| output.saturating_add(reasoning_tokens.unwrap_or(0)));
                 let error = (status == "failed")
                     .then(|| message.get("error"))
                     .flatten()
@@ -11476,12 +11541,8 @@ async fn session_import_handler(
                             input_tokens: tokens
                                 .and_then(|tokens| tokens.get("input"))
                                 .and_then(Value::as_u64),
-                            output_tokens: tokens
-                                .and_then(|tokens| tokens.get("output"))
-                                .and_then(Value::as_u64),
-                            reasoning_tokens: tokens
-                                .and_then(|tokens| tokens.get("reasoning"))
-                                .and_then(Value::as_u64),
+                            output_tokens,
+                            reasoning_tokens,
                             cache_read_tokens: tokens
                                 .and_then(|tokens| tokens.get("cache"))
                                 .and_then(|cache| cache.get("read"))
@@ -22852,6 +22913,7 @@ mod tests {
                     input_tokens: 11,
                     output_tokens: 7,
                     cached_tokens: Some(2),
+                    cache_write_tokens: None,
                     reasoning_tokens: Some(3),
                     total_tokens: None,
                     cost: Some(0.5),
@@ -22878,7 +22940,9 @@ mod tests {
         assert_eq!(messages.len(), 2, "{listed_value}");
         // Default order is desc: assistant first.
         assert_eq!(messages[0]["type"], "assistant");
-        assert_eq!(messages[0]["tokens"]["input"], 11);
+        assert_eq!(messages[0]["tokens"]["input"], 9);
+        assert_eq!(messages[0]["tokens"]["output"], 4);
+        assert_eq!(messages[0]["tokens"]["cache"]["read"], 2);
         assert_eq!(messages[0]["cost"], 0.5);
 
         let single = session_message_get_handler(
@@ -26091,7 +26155,7 @@ mod tests {
             let sse = concat!(
                 "data: {\"choices\":[{\"delta\":{\"content\":\"generated reply\"}}]}\n\n",
                 "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
-                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15,\"prompt_tokens_details\":{\"cached_tokens\":3},\"completion_tokens_details\":{\"reasoning_tokens\":2}}}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":5,\"total_tokens\":16,\"prompt_tokens_details\":{\"cached_tokens\":3,\"cache_write_tokens\":1},\"completion_tokens_details\":{\"reasoning_tokens\":2}}}\n\n",
                 "data: [DONE]\n\n"
             );
             axum::response::Response::builder()
@@ -26191,7 +26255,7 @@ mod tests {
         assert_eq!(value["data"]["tokens"]["output"], 3);
         assert_eq!(value["data"]["tokens"]["reasoning"], 2);
         assert_eq!(value["data"]["tokens"]["cache"]["read"], 3);
-        assert_eq!(value["data"]["tokens"]["cache"]["write"], 0);
+        assert_eq!(value["data"]["tokens"]["cache"]["write"], 1);
         assert!(
             value["data"]["cost"]
                 .as_f64()
@@ -26223,8 +26287,10 @@ mod tests {
             })
             .collect();
         assert_eq!(usages.len(), 1, "{lines:?}");
-        assert_eq!(usages[0].input_tokens, 10);
-        assert_eq!(usages[0].total_tokens, Some(15));
+        assert_eq!(usages[0].input_tokens, 11);
+        assert_eq!(usages[0].cached_tokens, Some(3));
+        assert_eq!(usages[0].cache_write_tokens, Some(1));
+        assert_eq!(usages[0].total_tokens, Some(16));
         assert_eq!(usages[0].source.as_deref(), Some("generate"));
         let messages = map_rollout_messages(dir.path(), &chat_id);
         assert_eq!(messages.len(), 2, "{messages:?}");
@@ -32219,6 +32285,7 @@ mod history_projection_tests {
                     input_tokens: 10,
                     output_tokens: 5,
                     cached_tokens: Some(3),
+                    cache_write_tokens: None,
                     reasoning_tokens: Some(1),
                     total_tokens: Some(15),
                     cost: Some(0.25),
@@ -32249,8 +32316,8 @@ mod history_projection_tests {
         assert_eq!(timeline[2]["ev"]["id"], "call-1");
         assert_eq!(timeline[2]["ev"]["status"], "completed");
         assert_eq!(timeline[2]["ev"]["preview"], "hello");
-        assert_eq!(assistant["metadata"]["usage"]["total_input_tokens"], 10);
-        assert_eq!(assistant["metadata"]["usage"]["total_output_tokens"], 5);
+        assert_eq!(assistant["metadata"]["usage"]["total_input_tokens"], 7);
+        assert_eq!(assistant["metadata"]["usage"]["total_output_tokens"], 4);
         assert_eq!(assistant["metadata"]["usage"]["total_cache_hit_tokens"], 3);
     }
 

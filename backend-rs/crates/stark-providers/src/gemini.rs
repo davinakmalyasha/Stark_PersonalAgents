@@ -992,6 +992,7 @@ fn parse_usage(usage: &Value) -> Usage {
         .and_then(Value::as_f64)
         .unwrap_or(0.0);
     Usage {
+        context_tokens: None,
         input_tokens,
         cached_tokens: cached,
         output_tokens,
@@ -1028,6 +1029,7 @@ fn parse_continued_usage(requests: &[Value]) -> Usage {
         })
         .sum();
     Usage {
+        context_tokens: None,
         input_tokens,
         cached_tokens: cached,
         output_tokens,

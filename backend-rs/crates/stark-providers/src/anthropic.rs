@@ -1705,6 +1705,7 @@ struct UsageBreakdown {
     cache_write: Option<u64>,
     output: Option<u64>,
     reasoning: Option<u64>,
+    context_tokens: Option<u64>,
     cache_ttl: Option<String>,
 }
 
@@ -1723,10 +1724,30 @@ fn sum_tokens(values: impl Iterator<Item = Option<u64>>) -> Option<u64> {
 }
 
 fn parse_usage_snapshot(usage: &Value) -> UsageBreakdown {
-    let iterations: Vec<&Value> = usage
+    let iteration_items = usage
         .get("iterations")
         .and_then(Value::as_array)
-        .filter(|items| !items.is_empty())
+        .filter(|items| !items.is_empty());
+    let context_tokens = iteration_items
+        .and_then(|items| items.last())
+        .and_then(Value::as_object)
+        .filter(|last| {
+            matches!(
+                last.get("type").and_then(Value::as_str),
+                Some("message" | "fallback_message")
+            )
+        })
+        .and_then(|last| {
+            sum_tokens(
+                [
+                    token(last.get("input_tokens")),
+                    token(last.get("cache_read_input_tokens")),
+                    token(last.get("cache_creation_input_tokens")),
+                ]
+                .into_iter(),
+            )
+        });
+    let iterations: Vec<&Value> = iteration_items
         .map(|items| items.iter().collect())
         .unwrap_or_else(|| vec![usage]);
     let non_cached = sum_tokens(
@@ -1760,6 +1781,7 @@ fn parse_usage_snapshot(usage: &Value) -> UsageBreakdown {
         cache_write,
         output,
         reasoning,
+        context_tokens,
         cache_ttl: usage_cache_ttl(usage),
     }
 }
@@ -1777,6 +1799,7 @@ fn merge_usage(
             cache_write: right.cache_write.or(left.cache_write),
             output: right.output.or(left.output),
             reasoning: right.reasoning.or(left.reasoning),
+            context_tokens: right.context_tokens.or(left.context_tokens),
             cache_ttl: right.cache_ttl.or(left.cache_ttl),
         }),
     }
@@ -1792,6 +1815,7 @@ impl UsageBreakdown {
             .saturating_add(cache_write);
         let output_tokens = self.output.unwrap_or(0);
         Usage {
+            context_tokens: self.context_tokens,
             input_tokens,
             cached_tokens: cache_read,
             output_tokens,
@@ -4262,5 +4286,99 @@ mod tests {
                 .contains("does not support media type text/html"),
             "{error}"
         );
+    }
+    #[test]
+    fn usage_iterations_context_tokens_and_partial_totals() {
+        let stream = |usage: Value| {
+            let lines = [
+                json!({"type":"message_start","message":{"usage":usage}}).to_string(),
+                r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"}}"#.to_string(),
+                r#"{"type":"message_stop"}"#.to_string(),
+            ];
+            let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+            let events = parse_stream_events(&refs).unwrap();
+            events
+                .into_iter()
+                .find_map(|event| match event {
+                    ProviderEvent::Usage(usage) => Some(usage),
+                    _ => None,
+                })
+                .expect("usage event")
+        };
+
+        let empty = stream(json!({
+            "input_tokens": 2, "output_tokens": 3,
+            "cache_read_input_tokens": null, "iterations": []
+        }));
+        assert_eq!(empty.input_tokens, 2);
+        assert_eq!(empty.output_tokens, 3);
+        assert_eq!(empty.total_tokens, 5);
+        assert_eq!(empty.context_tokens, None);
+
+        let compaction = stream(json!({
+            "input_tokens": 0, "output_tokens": 0,
+            "iterations": [{
+                "type": "compaction", "input_tokens": 7,
+                "cache_read_input_tokens": 3, "output_tokens": 2
+            }]
+        }));
+        assert_eq!(compaction.input_tokens, 10);
+        assert_eq!(compaction.output_tokens, 2);
+        assert_eq!(compaction.context_tokens, None);
+
+        let partial = stream(json!({
+            "iterations": [
+                {"type": "compaction", "input_tokens": 7, "cache_creation_input_tokens": 2},
+                {"type": "message", "output_tokens": 3}
+            ]
+        }));
+        assert_eq!(partial.input_tokens, 9);
+        assert_eq!(partial.output_tokens, 3);
+        assert_eq!(partial.context_tokens, None);
+
+        let fallback = stream(json!({
+            "input_tokens": 150, "output_tokens": 220,
+            "cache_read_input_tokens": 180000, "cache_creation_input_tokens": 500,
+            "iterations": [
+                {
+                    "type": "message", "input_tokens": 100,
+                    "cache_read_input_tokens": 90000,
+                    "cache_creation_input_tokens": 500, "output_tokens": 20
+                },
+                {
+                    "type": "fallback_message", "input_tokens": 50,
+                    "cache_read_input_tokens": 90000,
+                    "cache_creation_input_tokens": 0, "output_tokens": 200
+                }
+            ]
+        }));
+        assert_eq!(fallback.input_tokens, 180650);
+        assert_eq!(fallback.cached_tokens, 180000);
+        assert_eq!(fallback.output_tokens, 220);
+        assert_eq!(fallback.total_tokens, 180870);
+        assert_eq!(fallback.context_tokens, Some(90050));
+    }
+
+    #[test]
+    fn streaming_usage_merge_retains_iteration_context_tokens() {
+        let lines = [
+            r#"{"type":"message_start","message":{"usage":{"input_tokens":100,"cache_read_input_tokens":90000,"cache_creation_input_tokens":500,"output_tokens":0}}}"#.to_string(),
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":150,"output_tokens":220,"cache_read_input_tokens":180000,"cache_creation_input_tokens":500,"iterations":[{"type":"message","input_tokens":100,"cache_read_input_tokens":90000,"cache_creation_input_tokens":500,"output_tokens":20},{"type":"fallback_message","input_tokens":50,"cache_read_input_tokens":90000,"cache_creation_input_tokens":0,"output_tokens":200}]}}"#.to_string(),
+            r#"{"type":"message_stop"}"#.to_string(),
+        ];
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let events = parse_stream_events(&refs).unwrap();
+        let usage = events
+            .into_iter()
+            .find_map(|event| match event {
+                ProviderEvent::Usage(usage) => Some(usage),
+                _ => None,
+            })
+            .expect("usage event");
+        assert_eq!(usage.input_tokens, 180650);
+        assert_eq!(usage.cached_tokens, 180000);
+        assert_eq!(usage.output_tokens, 220);
+        assert_eq!(usage.total_tokens, 180870);
+        assert_eq!(usage.context_tokens, Some(90050));
     }
 }

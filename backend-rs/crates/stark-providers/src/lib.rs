@@ -1023,6 +1023,10 @@ impl ChatMessage {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Usage {
+    /// Full prompt context size in tokens when distinct from `input_tokens`
+    /// (upstream `Usage.contextTokens`, e.g. Anthropic's answering iteration).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<u64>,
     #[serde(default)]
     pub input_tokens: u64,
     #[serde(default)]
@@ -4364,6 +4368,7 @@ fn parse_usage(value: &Value) -> Usage {
         .and_then(Value::as_f64)
         .unwrap_or(0.0);
     Usage {
+        context_tokens: None,
         input_tokens,
         cached_tokens,
         output_tokens,

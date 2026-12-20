@@ -283,8 +283,9 @@ persist inside rollout
 function-call records for replay; in-band compaction blocks replay only to
 their originating provider with the `compact-2026-01-12` beta. Its stream
 parser maps text/thinking/tool deltas, server-tool results, compaction
-checkpoints, merged usage, signatures/redacted thinking, error frames, and
-stop reasons into Stark's canonical provider events. Responses
+checkpoints, merged usage (including summed iteration totals and answering
+`contextTokens`), signatures/redacted thinking, error frames, and stop
+reasons into Stark's canonical provider events. Responses
 lowering uses developer messages for system text,
 assistant/function_call/custom_tool_call items and
 function_call_output/custom_tool_call_output results, `strict:false` function

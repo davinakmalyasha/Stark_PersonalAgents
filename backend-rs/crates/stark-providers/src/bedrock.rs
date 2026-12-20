@@ -3382,6 +3382,7 @@ fn parse_usage(usage: &Value) -> Usage {
         .and_then(Value::as_u64)
         .unwrap_or_else(|| input_tokens.saturating_add(output_tokens));
     Usage {
+        context_tokens: None,
         input_tokens,
         cached_tokens: cache_read,
         output_tokens,
@@ -4414,6 +4415,7 @@ mod tests {
                     text: None
                 },
                 ProviderEvent::Usage(Usage {
+                    context_tokens: None,
                     input_tokens: 5,
                     cached_tokens: 0,
                     output_tokens: 2,

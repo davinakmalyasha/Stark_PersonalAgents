@@ -308,7 +308,9 @@ upstream media lowering
 (`input_image`, `input_file`/`file_url`, `input_audio` including PCM format,
 `input_video`, declared MIME/raw-base64 decoding, filename defaults and native
 `detail` metadata, plus xAI video file lowering), generated assistant media
-replay as portable image input, and maps `response.*` item and
+replay as portable image input, assistant message item ids and strict
+`phase` metadata (`commentary`/`final_answer`/null) carried through text
+start/end events and `text_native` replay, and maps `response.*` item and
 tool-argument deltas, merged usage, errors and completed/incomplete stop
 reasons into the same canonical events. Native compaction resolves from
 provider/model/variant `settings.compaction.type = "native"` (native uses the

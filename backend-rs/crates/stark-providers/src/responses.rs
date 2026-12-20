@@ -12,9 +12,10 @@
 //! interpreter, MCP, computer use, image generation and hosted clock helpers)
 //! with native item replay/portable content fallback, upstream media lowering
 //! (`input_image`, `input_file`, `input_audio`, `input_video` plus native
-//! detail metadata), and generated assistant media replay as portable image
-//! input. Namespaces, async tools and compaction checkpoints are not yet
-//! represented by Stark's `ChatMessage`.
+//! detail metadata), assistant message item ids and strict `phase` metadata
+//! (`commentary` / `final_answer` / null) round-tripped through `text_native`,
+//! and generated assistant media replay as portable image input. Namespaces
+//! and async tools are not yet represented by Stark's `ChatMessage`.
 
 use std::collections::{HashMap, HashSet};
 
@@ -166,6 +167,91 @@ fn invalid_request(message: impl Into<String>) -> ProviderError {
         retry_after: None,
         retryable: None,
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MessagePhase {
+    Commentary,
+    FinalAnswer,
+}
+
+impl MessagePhase {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Commentary => "commentary",
+            Self::FinalAnswer => "final_answer",
+        }
+    }
+
+    fn parse(value: &Value) -> Option<Self> {
+        match value.as_str()? {
+            "commentary" => Some(Self::Commentary),
+            "final_answer" => Some(Self::FinalAnswer),
+            _ => None,
+        }
+    }
+}
+
+/// Stream parser phase decode: absent stays absent, explicit null is
+/// `Some(None)`, and malformed values are ignored (upstream
+/// `parse_optional_phase`).
+fn parse_optional_phase(value: Option<&Value>) -> Option<Option<MessagePhase>> {
+    let value = value?;
+    if value.is_null() {
+        return Some(None);
+    }
+    MessagePhase::parse(value).map(Some)
+}
+
+fn message_phase_native(id: &str, phase: Option<Option<MessagePhase>>) -> Value {
+    let mut native = Map::new();
+    native.insert("itemId".to_string(), Value::String(id.to_string()));
+    if let Some(phase) = phase {
+        native.insert(
+            "phase".to_string(),
+            phase.map_or(Value::Null, |phase| {
+                Value::String(phase.as_str().to_string())
+            }),
+        );
+    }
+    Value::Object(native)
+}
+
+/// Strictly decode assistant text metadata from `text_native` for replay:
+/// `itemId` must be a string and `phase` must be null or a known phase.
+fn decode_assistant_text_metadata(
+    native: Option<&NativeContent>,
+    config: &ProviderConfig,
+    metadata_key: &str,
+) -> Result<(Option<String>, Option<Option<MessagePhase>>), ProviderError> {
+    let Some(native) = native.filter(|native| native.can_replay(config, metadata_key)) else {
+        return Ok((None, None));
+    };
+    let Some(map) = native.native.as_ref().and_then(Value::as_object) else {
+        return Ok((None, None));
+    };
+    let item_id = match map.get("itemId") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(id)) => Some(id.clone()),
+        Some(_) => {
+            return Err(invalid_request(
+                "Invalid message metadata: `itemId` must be a string",
+            ));
+        }
+    };
+    let phase = match map.get("phase") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(value) => match MessagePhase::parse(value) {
+            Some(phase) => Some(Some(phase)),
+            None => {
+                return Err(invalid_request(format!(
+                    "Invalid assistant message phase `{value}`: expected \"commentary\", \"final_answer\", or null"
+                )));
+            }
+        },
+    };
+    Ok((item_id, phase))
 }
 
 #[derive(Default)]
@@ -516,12 +602,31 @@ pub(crate) fn build_body(input: &RequestBody<'_>) -> Result<Value, ProviderError
                 if let Some(text) = message.content.as_deref()
                     && !text.is_empty()
                 {
-                    items.push(json!({
-                        "type": "message",
-                        "role": "assistant",
-                        "status": "completed",
-                        "content": [{"type": "output_text", "text": text}],
-                    }));
+                    let metadata_key =
+                        crate::metadata_key(ProviderProtocol::OpenAiResponses, input.config);
+                    let (item_id, phase) = decode_assistant_text_metadata(
+                        message.text_native.as_ref(),
+                        input.config,
+                        &metadata_key,
+                    )?;
+                    let mut item = Map::new();
+                    item.insert("type".to_string(), json!("message"));
+                    if let Some(id) = item_id {
+                        item.insert("id".to_string(), json!(id));
+                    }
+                    item.insert("role".to_string(), json!("assistant"));
+                    item.insert("status".to_string(), json!("completed"));
+                    item.insert(
+                        "content".to_string(),
+                        json!([{"type": "output_text", "text": text}]),
+                    );
+                    if let Some(phase) = phase {
+                        item.insert(
+                            "phase".to_string(),
+                            phase.map_or(Value::Null, |phase| json!(phase.as_str())),
+                        );
+                    }
+                    items.push(Value::Object(item));
                 }
                 for image in &message.images {
                     items.push(json!({
@@ -1773,7 +1878,8 @@ pub(crate) struct ResponsesStreamParser {
     tools: HashMap<String, ToolState>,
     next_tool_index: usize,
     message_id: Option<String>,
-    message_text_ids: HashSet<String>,
+    message_phase: Option<Option<MessagePhase>>,
+    open_text: Vec<(String, Value)>,
     reasoning_ids: HashSet<String>,
     reasoning_streamed: HashSet<String>,
     refused: bool,
@@ -1895,6 +2001,43 @@ impl ResponsesStreamParser {
         }
     }
 
+    fn text_start(&mut self, events: &mut Vec<ProviderEvent>, id: &str, native: Value) {
+        if self.open_text.iter().any(|(open_id, _)| open_id == id) {
+            return;
+        }
+        self.started = true;
+        self.open_text.push((id.to_string(), native.clone()));
+        events.push(ProviderEvent::TextStart {
+            native: Some(native),
+        });
+    }
+
+    fn text_delta(&mut self, events: &mut Vec<ProviderEvent>, id: &str, text: &str, native: Value) {
+        if text.is_empty() {
+            return;
+        }
+        self.text_start(events, id, native);
+        events.push(ProviderEvent::Text(text.to_string()));
+    }
+
+    fn text_end(
+        &mut self,
+        events: &mut Vec<ProviderEvent>,
+        id: &str,
+        native: Value,
+        text: Option<String>,
+    ) {
+        let Some(position) = self.open_text.iter().position(|(open_id, _)| open_id == id) else {
+            return;
+        };
+        self.started = true;
+        self.open_text.remove(position);
+        events.push(ProviderEvent::TextEnd {
+            native: Some(native),
+            text,
+        });
+    }
+
     fn on_output_text(
         &mut self,
         event: &Map<String, Value>,
@@ -1904,29 +2047,21 @@ impl ResponsesStreamParser {
         if self.message_id.as_deref() != Some(id) {
             return Vec::new();
         }
-        if kind.ends_with(".delta") {
-            let Some(delta) = event.get("delta").and_then(Value::as_str) else {
-                return Vec::new();
-            };
-            if delta.is_empty() {
-                return Vec::new();
-            }
-            self.message_text_ids.insert(id.to_string());
-            self.started = true;
-            return vec![ProviderEvent::Text(delta.to_string())];
-        }
-        if self.message_text_ids.contains(id) {
-            return Vec::new();
-        }
-        let Some(text) = event.get("text").and_then(Value::as_str) else {
+        let text = if kind.ends_with(".delta") {
+            event.get("delta").and_then(Value::as_str)
+        } else {
+            event.get("text").and_then(Value::as_str)
+        };
+        let Some(text) = text.filter(|text| !text.is_empty()) else {
             return Vec::new();
         };
-        if text.is_empty() {
+        if kind.ends_with(".done") && self.open_text.iter().any(|(open_id, _)| open_id == id) {
             return Vec::new();
         }
-        self.message_text_ids.insert(id.to_string());
-        self.started = true;
-        vec![ProviderEvent::Text(text.to_string())]
+        let native = message_phase_native(id, self.message_phase);
+        let mut events = Vec::new();
+        self.text_delta(&mut events, id, text, native);
+        events
     }
 
     fn on_refusal_text(&mut self, kind: &str, id: &str, text: &str) -> Vec<ProviderEvent> {
@@ -1936,20 +2071,16 @@ impl ResponsesStreamParser {
         if !text.is_empty() {
             self.refused = true;
         }
-        if kind.ends_with(".delta") {
-            if text.is_empty() {
-                return Vec::new();
-            }
-            self.message_text_ids.insert(id.to_string());
-            self.started = true;
-            return vec![ProviderEvent::Text(text.to_string())];
-        }
-        if self.message_text_ids.contains(id) || text.is_empty() {
+        if text.is_empty() {
             return Vec::new();
         }
-        self.message_text_ids.insert(id.to_string());
-        self.started = true;
-        vec![ProviderEvent::Text(text.to_string())]
+        if kind.ends_with(".done") && self.open_text.iter().any(|(open_id, _)| open_id == id) {
+            return Vec::new();
+        }
+        let native = message_phase_native(id, self.message_phase);
+        let mut events = Vec::new();
+        self.text_delta(&mut events, id, text, native);
+        events
     }
 
     fn on_reasoning_text(
@@ -2013,8 +2144,27 @@ impl ResponsesStreamParser {
         }
         let events = match item_type {
             "message" => {
+                let phase = parse_optional_phase(item.get("phase"));
+                let mut events = Vec::new();
+                let previous: Vec<(String, Value)> = self
+                    .open_text
+                    .iter()
+                    .filter(|(open_id, _)| open_id != &resolved)
+                    .cloned()
+                    .collect();
+                for (previous_id, previous_native) in previous {
+                    self.text_end(&mut events, &previous_id, previous_native, None);
+                }
+                let effective_phase = match phase {
+                    Some(phase) => Some(phase),
+                    None if self.message_id.as_deref() == Some(resolved.as_str()) => {
+                        self.message_phase
+                    }
+                    None => None,
+                };
                 self.message_id = Some(resolved);
-                Vec::new()
+                self.message_phase = effective_phase;
+                events
             }
             "reasoning" => {
                 if !self.reasoning_ids.insert(resolved.clone()) {
@@ -2123,6 +2273,14 @@ impl ResponsesStreamParser {
         let result = match item_type {
             "compaction" => self.finish_compaction(resolved, item),
             "message" => {
+                let active = self.message_id.as_deref() == Some(resolved);
+                let item_phase = parse_optional_phase(item.get("phase"));
+                let phase = match item_phase {
+                    Some(phase) => Some(phase),
+                    None if active => self.message_phase,
+                    None => None,
+                };
+                let native = message_phase_native(resolved, phase);
                 let mut text = String::new();
                 let mut refused = false;
                 if let Some(parts) = item.get("content").and_then(Value::as_array) {
@@ -2149,12 +2307,23 @@ impl ResponsesStreamParser {
                     self.refused = true;
                 }
                 let mut events = Vec::new();
-                if !text.is_empty() && !self.message_text_ids.contains(resolved) {
-                    self.message_text_ids.insert(resolved.to_string());
-                    events.push(ProviderEvent::Text(text));
+                if !text.is_empty()
+                    && !self
+                        .open_text
+                        .iter()
+                        .any(|(open_id, _)| open_id == resolved)
+                {
+                    self.text_start(&mut events, resolved, native.clone());
                 }
-                if self.message_id.as_deref() == Some(resolved) {
+                self.text_end(
+                    &mut events,
+                    resolved,
+                    native,
+                    (!text.is_empty()).then_some(text),
+                );
+                if active {
                     self.message_id = None;
+                    self.message_phase = None;
                 }
                 Ok(events)
             }
@@ -2589,6 +2758,13 @@ impl ResponsesStreamParser {
                     text: None,
                 });
             }
+        }
+        let open_text = std::mem::take(&mut self.open_text);
+        for (_, native) in open_text {
+            events.push(ProviderEvent::TextEnd {
+                native: Some(native),
+                text: None,
+            });
         }
         if let Some(usage) = response
             .and_then(|response| response.get("usage"))
@@ -3188,9 +3364,19 @@ mod tests {
                 if native == &json!({"itemId": "rs_1", "reasoningEncryptedContent": null})
                     && text == "think"
         ));
-        assert!(matches!(&events[3], ProviderEvent::Text(text) if text == "Hi"));
         assert!(matches!(
-            &events[4],
+            &events[3],
+            ProviderEvent::TextStart { native: Some(native) }
+                if native == &json!({"itemId": "msg_1"})
+        ));
+        assert!(matches!(&events[4], ProviderEvent::Text(text) if text == "Hi"));
+        assert!(matches!(
+            &events[5],
+            ProviderEvent::TextEnd { native: Some(native), text: Some(text) }
+                if native == &json!({"itemId": "msg_1"}) && text == "Hi"
+        ));
+        assert!(matches!(
+            &events[6],
             ProviderEvent::ToolCall {
                 index: 0,
                 id: Some(id),
@@ -3200,22 +3386,22 @@ mod tests {
             } if id == "call_abc" && name == "read"
         ));
         assert!(matches!(
-            &events[5],
+            &events[7],
             ProviderEvent::ToolCall { index: 0, id: None, name: None, arguments: Some(text) , provider_executed: false}
                 if text == "{\"file_path\":"
         ));
         assert!(matches!(
-            &events[6],
+            &events[8],
             ProviderEvent::ToolCall { index: 0, id: None, name: None, arguments: Some(text) , provider_executed: false}
                 if text == "\"a.txt\"}"
         ));
         assert!(matches!(
-            &events[7],
+            &events[9],
             ProviderEvent::ToolCallFinal { index: 0, id: Some(id), name: Some(name), arguments, header: None , provider_executed: false}
                 if id == "call_abc" && name == "read" && arguments == "{\"file_path\":\"a.txt\"}"
         ));
         assert!(matches!(
-            &events[8],
+            &events[10],
             ProviderEvent::Usage(usage)
                 if usage.input_tokens == 12
                     && usage.cached_tokens == 4
@@ -3224,10 +3410,10 @@ mod tests {
                     && usage.total_tokens == 17
         ));
         assert!(matches!(
-            &events[9],
+            &events[11],
             ProviderEvent::Done { finish_reason: Some(reason) } if reason == "tool-calls"
         ));
-        assert_eq!(events.len(), 10);
+        assert_eq!(events.len(), 12);
     }
 
     #[tokio::test]
@@ -4886,6 +5072,139 @@ mod tests {
             events
                 .iter()
                 .any(|event| matches!(event, ProviderEvent::Done { .. }))
+        );
+    }
+    #[test]
+    fn lowers_assistant_message_phase_metadata_and_rejects_malformed() {
+        let config = test_config("openai", "gpt-5");
+        let scoped =
+            |payload: Value| crate::NativeContent::new(payload, "openai", "gpt-5", "openai");
+        let messages = vec![
+            ChatMessage::user("hi"),
+            ChatMessage::assistant("checking").with_text_native(Some(scoped(
+                json!({"itemId": "msg_1", "phase": "commentary"}),
+            ))),
+            ChatMessage::assistant("done")
+                .with_text_native(Some(scoped(json!({"itemId": "msg_2", "phase": null})))),
+            ChatMessage::assistant("plain")
+                .with_text_native(Some(scoped(json!({"itemId": "msg_3"})))),
+        ];
+        let body = hosted_body(&config, &messages, false);
+        assert_eq!(
+            body["input"][1],
+            json!({
+                "type": "message",
+                "id": "msg_1",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": "checking"}],
+                "phase": "commentary",
+            })
+        );
+        assert_eq!(body["input"][2]["id"], json!("msg_2"));
+        assert_eq!(body["input"][2]["phase"], Value::Null);
+        assert_eq!(body["input"][3]["id"], json!("msg_3"));
+        assert!(body["input"][3].get("phase").is_none());
+
+        let foreign =
+            ChatMessage::assistant("foreign").with_text_native(Some(crate::NativeContent::new(
+                json!({"itemId": "msg_x", "phase": "not-a-phase"}),
+                "anthropic",
+                "claude",
+                "openai",
+            )));
+        let body = hosted_body(&config, &[foreign], false);
+        assert_eq!(
+            body["input"][0],
+            json!({
+                "type": "message",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": "foreign"}],
+            })
+        );
+
+        let invalid = ChatMessage::assistant("bad").with_text_native(Some(scoped(
+            json!({"itemId": "msg_bad", "phase": "summary"}),
+        )));
+        let error = build_body(&RequestBody {
+            config: &config,
+            messages: &[invalid],
+            tools: &[],
+            customs: &HashMap::new(),
+            temperature: 0.0,
+            effort: None,
+            verbosity: None,
+            max_output_tokens: None,
+            cache: CacheSetting::None,
+            affinity: None,
+            native: None,
+        })
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Invalid assistant message phase"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn stream_parser_carries_message_phase_metadata() {
+        let mut parser = ResponsesStreamParser::default();
+        let mut events = parser
+            .parse_event(
+                r#"{"type":"response.output_item.added","output_index":0,"item":{"id":"msg_1","type":"message","role":"assistant","status":"in_progress","phase":"commentary","content":[]}}"#,
+            )
+            .unwrap();
+        assert!(events.is_empty());
+        events.extend(
+            parser
+                .parse_event(
+                    r#"{"type":"response.output_text.delta","output_index":0,"item_id":"msg_1","content_index":0,"delta":"note"}"#,
+                )
+                .unwrap(),
+        );
+        events.extend(
+            parser
+                .parse_event(
+                    r#"{"type":"response.output_item.done","output_index":0,"item":{"id":"msg_1","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"note"}]}}"#,
+                )
+                .unwrap(),
+        );
+        events.extend(
+            parser
+                .parse_event(
+                    r#"{"type":"response.output_item.added","output_index":1,"item":{"id":"msg_2","type":"message","role":"assistant","status":"in_progress","content":[]}}"#,
+                )
+                .unwrap(),
+        );
+        events.extend(
+            parser
+                .parse_event(
+                    r#"{"type":"response.output_item.done","output_index":1,"item":{"id":"msg_2","type":"message","role":"assistant","status":"completed","phase":null,"content":[{"type":"output_text","text":"answer"}]}}"#,
+                )
+                .unwrap(),
+        );
+        assert_eq!(
+            events,
+            vec![
+                ProviderEvent::TextStart {
+                    native: Some(json!({"itemId": "msg_1", "phase": "commentary"}))
+                },
+                ProviderEvent::Text("note".to_string()),
+                ProviderEvent::TextEnd {
+                    native: Some(json!({"itemId": "msg_1", "phase": "commentary"})),
+                    text: Some("note".to_string()),
+                },
+                ProviderEvent::TextStart {
+                    native: Some(json!({"itemId": "msg_2", "phase": null}))
+                },
+                ProviderEvent::TextEnd {
+                    native: Some(json!({"itemId": "msg_2", "phase": null})),
+                    text: Some("answer".to_string()),
+                },
+            ]
         );
     }
 }

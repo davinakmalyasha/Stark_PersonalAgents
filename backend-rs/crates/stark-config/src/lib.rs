@@ -254,6 +254,9 @@ pub struct ProviderSpec {
     pub label: String,
     #[serde(default)]
     pub base_url: String,
+    /// Upstream provider-level `settings` (e.g. `compaction: {type}` policy).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings: Option<Value>,
     /// Environment variable(s) holding the API key. Values are never stored in
     /// the config file.
     #[serde(default)]
@@ -401,6 +404,7 @@ impl ProvidersFile {
                         },
                     ),
                 ]),
+                settings: None,
                 default_model: "flash".to_string(),
             },
         );
@@ -435,6 +439,7 @@ impl ProvidersFile {
                         input_modalities: Vec::new(),
                     },
                 )]),
+                settings: None,
                 default_model: "flash".to_string(),
             },
         );
@@ -463,6 +468,7 @@ impl ProvidersFile {
                         input_modalities: Vec::new(),
                     },
                 )]),
+                settings: None,
                 default_model: "chat".to_string(),
             },
         );
@@ -491,6 +497,7 @@ impl ProvidersFile {
                         input_modalities: Vec::new(),
                     },
                 )]),
+                settings: None,
                 default_model: "flash".to_string(),
             },
         );

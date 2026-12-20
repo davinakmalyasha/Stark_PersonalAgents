@@ -18,11 +18,11 @@
 //! DIVERGES FROM vendor/opencode (packages/core/src/session/compaction.ts):
 //! a configured compaction agent model overrides the summary model
 //! id on the session provider client (see `compaction_model_for` in
-//! `lib.rs`); native compaction always reports unsupported-operation
-//! because no Stark provider implements it (the plumbing and history
-//! boundary handling are ported regardless). The goal reminder is a
-//! durable synthetic recorded by the step hook before the step request,
-//! so compaction loads it from history when it is present.
+//! `lib.rs`); native compaction uses the session model and calls the
+//! OpenAI Responses `/responses/compact` endpoint or in-band
+//! `compaction_trigger`. The goal reminder is a durable synthetic
+//! recorded by the step hook before the step request, so compaction
+//! loads it from history when it is present.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -2442,16 +2442,132 @@ pub async fn compact(
     }
 }
 
+async fn local_history_entries(loaded: &Loaded, call: &CompactCall) -> Vec<Entry> {
+    if let Some(store) = &call.store
+        && let Some(path) =
+            stark_store::rollout::find_rollout(store.harness_root(), &call.session_id)
+    {
+        let lines = stark_store::rollout::read_rollout(&path);
+        let epoch = store
+            .instruction_epoch_start(&call.session_id)
+            .await
+            .ok()
+            .flatten();
+        return crate::history::load_entries(&lines, &crate::history::Boundary::Local, epoch);
+    }
+    loaded.entries.clone()
+}
+
+fn native_error_type(error: &stark_providers::ProviderError) -> String {
+    let ty = match error {
+        stark_providers::ProviderError::HttpStatus { status, .. } => match status {
+            429 => "provider.rate-limit",
+            401 | 403 => "provider.auth",
+            400..=499 => "provider.invalid-request",
+            _ => "provider.internal",
+        },
+        stark_providers::ProviderError::UsageLimit(_) => "provider.quota",
+        stark_providers::ProviderError::Request(_)
+        | stark_providers::ProviderError::Transport(_)
+        | stark_providers::ProviderError::Stream { .. } => "provider.transport",
+        stark_providers::ProviderError::Json(_)
+        | stark_providers::ProviderError::InvalidOutput { .. } => "provider.invalid-output",
+        stark_providers::ProviderError::ContentFilter(_) => "provider.content-filter",
+        stark_providers::ProviderError::MissingApiKey => "provider.auth",
+    };
+    ty.to_string()
+}
+
+fn classify_native_error(error: &stark_providers::ProviderError) -> SendError {
+    if error.is_content_filter() {
+        return SendError::Failure(Failure::new(
+            "provider.content-filter",
+            format!("Compaction summary was blocked by the provider: {error}"),
+        ));
+    }
+    let message = error.to_string();
+    let lower = message.to_lowercase();
+    let kind = if lower.contains("payload too large") || lower.contains("status 413") {
+        AiKind::PayloadTooLarge
+    } else if lower.contains("media")
+        && (lower.contains("limit") || lower.contains("support") || lower.contains("size"))
+    {
+        AiKind::MediaLimit
+    } else if (lower.contains("context")
+        || lower.contains("maximum context")
+        || lower.contains("too many tokens"))
+        && (lower.contains("length")
+            || lower.contains("exceed")
+            || lower.contains("large")
+            || lower.contains("tokens")
+            || lower.contains("400"))
+    {
+        AiKind::Overflow
+    } else {
+        AiKind::Other
+    };
+    SendError::Ai {
+        kind,
+        ty: native_error_type(error),
+        message,
+        retryable: error.is_retryable(),
+    }
+}
+
+/// Sends one native compaction request over the route's mechanism. Trigger
+/// routes prepend the retained recent user messages and append the encrypted
+/// checkpoint; endpoint routes use the provider's replacement window.
+async fn send_native_compaction(
+    provider: &Provider,
+    messages: &[ChatMessage],
+    tools: &[Value],
+    session: ProviderSession<'_>,
+    retained: &[ChatMessage],
+) -> Result<(ResultData, Option<Usage>), SendError> {
+    if provider.supports_compaction_trigger() {
+        let response = provider
+            .compact_trigger(messages, tools, session)
+            .await
+            .map_err(|error| classify_native_error(&error))?;
+        let mut window = retained.to_vec();
+        window.push(ChatMessage::assistant("").with_compaction(Some(response.checkpoint.clone())));
+        Ok((
+            ResultData {
+                text: String::new(),
+                native: Some(json!({
+                    "messages": crate::history::encode_native_messages(&window),
+                })),
+                keep_id: None,
+            },
+            response.usage,
+        ))
+    } else {
+        let response = provider
+            .compact_endpoint(messages, tools, session)
+            .await
+            .map_err(|error| classify_native_error(&error))?;
+        Ok((
+            ResultData {
+                text: String::new(),
+                native: Some(json!({
+                    "messages": crate::history::encode_native_messages(&response.messages),
+                })),
+                keep_id: None,
+            },
+            response.usage,
+        ))
+    }
+}
+
 async fn compact_natively(
     loaded: &Loaded,
     budget: f64,
     keep: usize,
-    _provider: &Provider,
-    _cancel: &CancellationToken,
-    _call: &CompactCall,
-    _spend: &mut Tokens,
+    provider: &Provider,
+    cancel: &CancellationToken,
+    call: &CompactCall,
+    spend: &mut Tokens,
 ) -> Result<ResultData, Failure> {
-    let _ = budget;
     let has_text = loaded
         .entries
         .iter()
@@ -2459,17 +2575,168 @@ async fn compact_natively(
     if !has_text {
         return Err(nothing_to_compact());
     }
-    let _ = keep;
-    // DIVERGES FROM vendor/opencode (packages/core/src/session/compaction.ts):
-    // no Stark provider exposes a native compaction endpoint, so the
-    // `ai.canCompact` branches always report unsupported here.
-    Err(Failure::new(
-        "provider.unsupported-operation",
-        format!(
-            "Native compaction is not supported for {}/unknown",
-            loaded.model.provider_id
-        ),
-    ))
+    let effective = provider
+        .with_model(&loaded.model.ref_id)
+        .unwrap_or_else(|_| provider.clone());
+    let trigger = effective.supports_compaction_trigger();
+    let endpoint = effective.supports_compaction_endpoint();
+    if !trigger && !endpoint {
+        let mode = effective.config().mode.trim();
+        let provider_name = if mode.is_empty() {
+            loaded.model.provider_id.as_str()
+        } else {
+            mode
+        };
+        return Err(Failure::new(
+            "provider.unsupported-operation",
+            format!(
+                "Native compaction is not supported for {}/{}",
+                provider_name,
+                effective.protocol().as_str()
+            ),
+        ));
+    }
+    // Trigger compaction retains whole recent user messages (and automation
+    // tasks) from the local transcript, ignoring earlier native checkpoints.
+    let retained_messages: Vec<ChatMessage> = if trigger {
+        let history = local_history_entries(loaded, call).await;
+        recent_user_entries(&history, keep)
+            .iter()
+            .flat_map(|entry| to_llm_messages(std::slice::from_ref(entry)))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let prepared = prepare(loaded, &loaded.entries, budget);
+    let clone_prepared = |source: &Prepared| Prepared {
+        tagged: source.tagged.clone(),
+        tools: source.tools.clone(),
+        max_tokens: source.max_tokens,
+    };
+    let mut target = budget;
+    let mut fit = budget;
+    let mut rejections = 0usize;
+    let mut rejected: Option<f64> = None;
+    let mut as_text = false;
+    let mut retry_attempts = 0u64;
+    #[derive(Clone, Copy, PartialEq)]
+    enum Which {
+        Prepared,
+        History,
+        Flattened,
+    }
+    loop {
+        if cancel.is_cancelled() {
+            return Err(Failure::new(
+                "compaction.interrupted",
+                "Compaction was interrupted",
+            ));
+        }
+        let prepared_estimate = prepared.estimate(loaded) as f64;
+        let unchanged = if as_text {
+            None
+        } else if prepared_estimate <= fit {
+            Some((clone_prepared(&prepared), Which::Prepared))
+        } else if prepared_estimate <= target {
+            Some((clone_prepared(&prepared), Which::History))
+        } else {
+            None
+        };
+        let (request, which) = match unchanged {
+            Some(found) => found,
+            None => match flatten_and_drop_oldest(&prepared, loaded, target) {
+                Some(flattened) => (flattened, Which::Flattened),
+                None if rejections > 0 => {
+                    return Err(Failure::new(
+                        "compaction.failed",
+                        "The compaction request cannot be reduced further without losing the latest exchange or checkpoint",
+                    ));
+                }
+                None if as_text => {
+                    match flatten_and_drop_oldest(&prepared, loaded, f64::INFINITY) {
+                        Some(flattened) => (flattened, Which::Flattened),
+                        None => {
+                            return Err(Failure::new(
+                                "compaction.failed",
+                                "The compaction request cannot be reduced further without losing the latest exchange or checkpoint",
+                            ));
+                        }
+                    }
+                }
+                None => (clone_prepared(&prepared), Which::History),
+            },
+        };
+        let messages = request.messages();
+        let session = ProviderSession {
+            session_id: &call.session_id,
+            affinity: &call.affinity,
+            reasoning_effort: None,
+            max_tokens: None,
+            text_verbosity: loaded.text_verbosity.as_deref(),
+            native: loaded.model.native_options.as_ref(),
+            cache_ttl: loaded.model.cache_ttl.as_deref(),
+        };
+        let future = Box::pin(send_native_compaction(
+            &effective,
+            &messages,
+            &request.tools,
+            session,
+            &retained_messages,
+        ));
+        tokio::pin!(future);
+        let attempt = tokio::select! {
+            _ = cancel.cancelled() => {
+                return Err(Failure::new(
+                    "compaction.interrupted",
+                    "Compaction was interrupted",
+                ));
+            }
+            result = &mut future => result,
+        };
+        match attempt {
+            Ok((data, usage)) => {
+                if let Some(usage) = usage.as_ref() {
+                    let recorded = tokens_from_usage(usage);
+                    *spend = spend.add(&recorded);
+                }
+                return Ok(data);
+            }
+            Err(SendError::Failure(failure)) => return Err(failure),
+            Err(SendError::Ai {
+                kind,
+                ty,
+                message,
+                retryable,
+            }) => {
+                if matches!(kind, AiKind::PayloadTooLarge | AiKind::MediaLimit)
+                    && matches!(which, Which::Prepared | Which::History)
+                {
+                    as_text = true;
+                    continue;
+                }
+                if matches!(kind, AiKind::PayloadTooLarge | AiKind::Overflow) {
+                    let Some(step) = SHRINK_STEPS.get(rejections).copied() else {
+                        return Err(Failure::new(ty, message));
+                    };
+                    rejected.get_or_insert_with(|| request.estimate(loaded) as f64);
+                    if which != Which::Flattened {
+                        as_text = true;
+                    }
+                    target = (rejected.unwrap() * step).floor();
+                    fit = target;
+                    rejections += 1;
+                    continue;
+                }
+                let max_retries = stark_providers::stream_max_retries();
+                if retryable && retry_attempts < max_retries {
+                    retry_attempts += 1;
+                    tokio::time::sleep(stark_providers::backoff_delay(retry_attempts)).await;
+                    continue;
+                }
+                return Err(Failure::new(ty, message));
+            }
+        }
+    }
 }
 
 /// The newest whole, real user messages within `keep` tokens — used by the
@@ -2482,9 +2749,10 @@ pub fn recent_user_entries(entries: &[Entry], keep: usize) -> Vec<Entry> {
     let start = oldest_to_drop(
         &users,
         |entry| {
-            recent_text(entry)
-                .map(|text| token_estimate(&text) + 1)
-                .unwrap_or(0)
+            to_llm_messages(std::slice::from_ref(*entry))
+                .iter()
+                .map(estimate_message)
+                .sum::<u64>()
         },
         keep as u64,
     );
@@ -3265,5 +3533,251 @@ mod tests {
                 .await
                 .is_none()
         );
+    }
+    #[test]
+    fn recent_user_entries_counts_media_and_drops_whole_messages() {
+        let long = "x".repeat(63_000 * 4);
+        let mut newest = user_entry(1, &long);
+        if let EntryKind::User { images, .. } = &mut newest.kind {
+            images.push(stark_providers::ImagePart::new(
+                "data:image/png;base64,aGVsbG8=",
+                "",
+            ));
+        }
+        assert!(recent_user_entries(&[user_entry(0, "old"), newest.clone()], 64_000).is_empty());
+        let mut short = newest.clone();
+        if let EntryKind::User { text, .. } = &mut short.kind {
+            *text = "new".to_string();
+        }
+        let retained = recent_user_entries(&[user_entry(0, &long), short], 64_000);
+        assert_eq!(retained.len(), 1);
+        assert!(matches!(
+            &retained[0].kind,
+            EntryKind::User { text, .. } if text == "new"
+        ));
+    }
+
+    #[tokio::test]
+    async fn native_compaction_trigger_installs_checkpoint_window() {
+        use axum::routing::post;
+        use axum::{Json, Router};
+
+        let bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let captured = bodies.clone();
+        let app = Router::new().route(
+            "/v1/responses",
+            post(move |Json(body): Json<Value>| {
+                let captured = captured.clone();
+                async move {
+                    captured.lock().unwrap().push(body);
+                    (
+                        [("content-type", "text/event-stream")],
+                        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"output\":[{\"type\":\"compaction\",\"id\":\"cmp_1\",\"encrypted_content\":\"opaque\"}],\"usage\":{\"input_tokens\":20,\"output_tokens\":4,\"total_tokens\":24}}}\n\n",
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let provider = Provider::new(stark_providers::ProviderConfig {
+            mode: "openai".to_string(),
+            base_url: format!("http://{address}/v1"),
+            api_key: "test".to_string(),
+            model: "m1".to_string(),
+        })
+        .unwrap()
+        .with_protocol(stark_providers::ProviderProtocol::OpenAiResponses);
+        let entries = vec![
+            user_entry(0, "First real user request"),
+            Entry {
+                id: "m1".to_string(),
+                seq: 1,
+                time_ms: 0,
+                origin: None,
+                kind: EntryKind::Synthetic {
+                    text: "Synthetic context".to_string(),
+                    description: String::new(),
+                    paths: Vec::new(),
+                    metadata: Some(json!({"source": "shell"})),
+                },
+            },
+            user_entry(2, "Second real user request"),
+        ];
+        let mut loaded = loaded_with(entries, 200_000);
+        loaded.model.native = true;
+        let mut spend = Tokens::default();
+        let cancel = CancellationToken::new();
+        let data = compact_natively(
+            &loaded,
+            170_000.0,
+            15_000,
+            &provider,
+            &cancel,
+            &CompactCall {
+                session_id: "chat".to_string(),
+                affinity: "chat".to_string(),
+                started: None,
+                store: None,
+            },
+            &mut spend,
+        )
+        .await
+        .unwrap();
+        assert_eq!(data.text, "");
+        assert!(data.keep_id.is_none());
+        let window = data.native.unwrap();
+        let messages = window["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 3);
+        let user_texts: Vec<&str> = messages
+            .iter()
+            .filter(|message| message["role"] == "user")
+            .map(|message| message["content"][0]["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            user_texts,
+            vec!["First real user request", "Second real user request"]
+        );
+        assert!(!window.to_string().contains("Synthetic context"));
+        let last = messages.last().unwrap();
+        assert_eq!(last["role"], "assistant");
+        assert_eq!(last["content"][0]["type"], "compaction");
+        assert_eq!(last["content"][0]["provider"], "openai");
+        assert_eq!(last["content"][0]["id"], "cmp_1");
+        assert_eq!(last["content"][0]["encrypted"], "opaque");
+        assert_eq!(spend.input, 20);
+        assert_eq!(spend.output, 4);
+
+        let body = &bodies.lock().unwrap()[0];
+        assert_eq!(
+            body["input"].as_array().unwrap().last().unwrap(),
+            &json!({"type": "compaction_trigger"})
+        );
+        assert_eq!(body["model"], json!("m1"));
+        assert_eq!(body["stream"], json!(true));
+        assert_eq!(body["store"], json!(false));
+
+        // The installed window replays as the two retained users plus the
+        // encrypted assistant checkpoint.
+        let compaction = Entry {
+            id: "m3".to_string(),
+            seq: 3,
+            time_ms: 0,
+            origin: None,
+            kind: EntryKind::Compaction(crate::history::CompactionEntry {
+                status: "completed".to_string(),
+                reason: "manual".to_string(),
+                summary: String::new(),
+                keep_id: None,
+                recent: None,
+                model: Some(ModelRef {
+                    provider_id: "stark-rs".to_string(),
+                    id: "m1".to_string(),
+                    variant: None,
+                }),
+                tokens: None,
+                error: None,
+                subagents: Vec::new(),
+                background: Vec::new(),
+                native: Some(window),
+            }),
+        };
+        let replayed = crate::history::to_llm_messages(std::slice::from_ref(&compaction));
+        assert_eq!(replayed.len(), 3);
+        assert_eq!(
+            replayed[0].content.as_deref(),
+            Some("First real user request")
+        );
+        assert_eq!(
+            replayed[1].content.as_deref(),
+            Some("Second real user request")
+        );
+        let checkpoint = replayed[2].compaction.as_ref().unwrap();
+        assert_eq!(checkpoint.provider, "openai");
+        assert_eq!(checkpoint.id.as_deref(), Some("cmp_1"));
+        assert_eq!(checkpoint.encrypted.as_deref(), Some("opaque"));
+    }
+
+    #[tokio::test]
+    async fn native_compaction_endpoint_installs_replacement_window() {
+        use axum::routing::post;
+        use axum::{Json, Router};
+
+        let bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let captured = bodies.clone();
+        let app = Router::new().route(
+            "/v1/responses/compact",
+            post(move |Json(body): Json<Value>| {
+                let captured = captured.clone();
+                async move {
+                    captured.lock().unwrap().push(body);
+                    Json(json!({
+                        "id": "compact_endpoint",
+                        "object": "response.compaction",
+                        "output": [
+                            {
+                                "type": "message",
+                                "role": "user",
+                                "content": [{"type": "input_text", "text": "endpoint retained"}],
+                            },
+                            {"type": "compaction", "id": "cmp_2", "encrypted_content": "enc2"},
+                        ],
+                        "usage": {"input_tokens": 10, "output_tokens": 3, "total_tokens": 13},
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let provider = Provider::new(stark_providers::ProviderConfig {
+            mode: "xai".to_string(),
+            base_url: format!("http://{address}/v1"),
+            api_key: "test".to_string(),
+            model: "m1".to_string(),
+        })
+        .unwrap()
+        .with_protocol(stark_providers::ProviderProtocol::OpenAiResponses);
+        assert!(!provider.supports_compaction_trigger());
+        assert!(provider.supports_compaction_endpoint());
+        let mut loaded = loaded_with(vec![user_entry(0, "Original user")], 200_000);
+        loaded.model.native = true;
+        loaded.model.provider_id = "xai".to_string();
+        let mut spend = Tokens::default();
+        let cancel = CancellationToken::new();
+        let data = compact_natively(
+            &loaded,
+            170_000.0,
+            15_000,
+            &provider,
+            &cancel,
+            &CompactCall {
+                session_id: "chat".to_string(),
+                affinity: "chat".to_string(),
+                started: None,
+                store: None,
+            },
+            &mut spend,
+        )
+        .await
+        .unwrap();
+        assert_eq!(data.text, "");
+        let window = data.native.unwrap();
+        let messages = window["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0]["role"], "user");
+        assert_eq!(messages[0]["content"][0]["text"], "endpoint retained");
+        assert_eq!(messages[1]["content"][0]["provider"], "xai");
+        assert_eq!(messages[1]["content"][0]["id"], "cmp_2");
+        assert_eq!(messages[1]["content"][0]["encrypted"], "enc2");
+        assert_eq!(spend.input, 10);
+        assert_eq!(spend.output, 3);
+        let body = &bodies.lock().unwrap()[0];
+        assert!(body.get("stream").is_none());
+        assert!(body.get("store").is_none());
     }
 }

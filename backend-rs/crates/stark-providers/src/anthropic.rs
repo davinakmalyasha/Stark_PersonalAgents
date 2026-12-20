@@ -2261,7 +2261,9 @@ impl AnthropicStreamParser {
         if let Some(text) = self.compactions.remove(&index) {
             return Ok(vec![ProviderEvent::Compaction {
                 provider: self.provider.clone(),
+                id: None,
                 text,
+                encrypted: None,
             }]);
         }
         match self.blocks.remove(&index) {
@@ -3916,7 +3918,9 @@ mod tests {
                 ChatMessage::user("hello"),
                 ChatMessage::assistant("").with_compaction(Some(crate::ChatCompaction {
                     provider: "anthropic".to_string(),
+                    id: None,
                     text: summary.clone(),
+                    encrypted: None,
                 })),
                 ChatMessage::user("continue"),
             ];
@@ -3951,7 +3955,9 @@ mod tests {
         let wrong = vec![
             ChatMessage::assistant("").with_compaction(Some(crate::ChatCompaction {
                 provider: "google".to_string(),
+                id: None,
                 text: Some("summary".to_string()),
+                encrypted: None,
             })),
         ];
         let error = build_body(&RequestBody {
@@ -3989,7 +3995,7 @@ mod tests {
             let events = parse_stream_events(&refs).unwrap();
             assert!(matches!(
                 &events[0],
-                ProviderEvent::Compaction { provider, text }
+                ProviderEvent::Compaction { provider, text, .. }
                     if provider == "anthropic" && text.as_deref() == summary
             ));
             assert!(

@@ -222,6 +222,30 @@ pub async fn record_function_call(
     .await
 }
 
+/// Records a provider-generated compaction part in the assistant transcript.
+pub async fn record_compaction_part(
+    store: &stark_store::ChatStore,
+    writer: &mut RolloutWriter,
+    chat_id: &str,
+    compaction: &stark_providers::ChatCompaction,
+) -> u64 {
+    record(
+        store,
+        writer,
+        chat_id,
+        RolloutItem::ResponseItem {
+            payload: ResponseItemPayload::Compaction {
+                provider: compaction.provider.clone(),
+                id: compaction.id.clone(),
+                text: compaction.text.clone(),
+                encrypted: compaction.encrypted.clone(),
+            },
+            metadata: None,
+        },
+    )
+    .await
+}
+
 pub async fn record_function_output(
     store: &stark_store::ChatStore,
     writer: &mut RolloutWriter,

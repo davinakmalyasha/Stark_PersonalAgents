@@ -165,6 +165,17 @@ pub enum ResponseItemPayload {
         output: String,
         is_error: bool,
     },
+    /// Provider-generated in-band compaction part persisted in the assistant
+    /// message content (Anthropic summary/Responses encrypted checkpoint).
+    Compaction {
+        provider: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        encrypted: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

@@ -801,7 +801,33 @@ pub type NativeMetadata = Map<String, Value>;
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChatCompaction {
     pub provider: String,
+    pub id: Option<String>,
     pub text: Option<String>,
+    pub encrypted: Option<String>,
+}
+
+impl ChatCompaction {
+    pub fn summary(provider: impl Into<String>, text: Option<String>) -> Self {
+        Self {
+            provider: provider.into(),
+            id: None,
+            text,
+            encrypted: None,
+        }
+    }
+
+    pub fn encrypted(
+        provider: impl Into<String>,
+        id: Option<String>,
+        encrypted: impl Into<String>,
+    ) -> Self {
+        Self {
+            provider: provider.into(),
+            id,
+            text: None,
+            encrypted: Some(encrypted.into()),
+        }
+    }
 }
 
 /// Result payload of a provider-executed (hosted) tool such as Anthropic
@@ -1209,10 +1235,13 @@ pub enum ProviderEvent {
         result_type: Option<String>,
         native: Option<Box<Value>>,
     },
-    /// Native in-band compaction checkpoint block (Anthropic compaction).
+    /// Native compaction checkpoint block (Anthropic summary compaction or
+    /// OpenAI Responses encrypted compaction item).
     Compaction {
         provider: String,
+        id: Option<String>,
         text: Option<String>,
+        encrypted: Option<String>,
     },
     /// Provider-generated media output (e.g. Gemini inline image) emitted
     /// inside the stream with optional replay metadata.
@@ -1221,6 +1250,21 @@ pub enum ProviderEvent {
     Done {
         finish_reason: Option<String>,
     },
+}
+
+/// Explicit `/responses/compact` replacement window and usage.
+#[derive(Debug, Clone)]
+pub struct CompactionResponse {
+    pub messages: Vec<ChatMessage>,
+    pub usage: Option<Usage>,
+}
+
+/// Trigger checkpoint response (`compaction_trigger`) and response id.
+#[derive(Debug, Clone)]
+pub struct CompactionCheckpointResponse {
+    pub checkpoint: ChatCompaction,
+    pub response_id: String,
+    pub usage: Option<Usage>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1904,7 +1948,7 @@ fn js_number(number: &serde_json::Number) -> String {
 
 /// Compact JSON with JavaScript semantics (key order and number rendering),
 /// matching OpenCode's `ProviderShared.encodeJson`.
-fn js_json(value: &Value) -> String {
+pub fn js_json(value: &Value) -> String {
     match value {
         Value::Null => "null".to_string(),
         Value::Bool(value) => value.to_string(),
@@ -2649,6 +2693,17 @@ fn freeform_stream(
     Box::pin(out)
 }
 
+fn is_azure_responses(config: &ProviderConfig) -> bool {
+    let mode = config.mode.to_ascii_lowercase();
+    if mode.contains("azure") {
+        return true;
+    }
+    let base = config.base_url.to_ascii_lowercase();
+    base.contains(".openai.azure.com")
+        || base.contains(".cognitiveservices.azure.com")
+        || base.contains(".services.ai.azure.com")
+}
+
 fn openai_chat_supports_store(config: &ProviderConfig) -> bool {
     let mode = config.mode.to_ascii_lowercase();
     let base = config.base_url.to_ascii_lowercase();
@@ -3310,6 +3365,155 @@ impl Provider {
             .to_vec())
     }
 
+    /// Whether this route supports explicit (endpoint or in-band trigger)
+    /// native compaction (upstream `ai.canCompact`).
+    pub fn supports_compaction_endpoint(&self) -> bool {
+        self.protocol == ProviderProtocol::OpenAiResponses
+    }
+
+    /// Whether this route supports a `compaction_trigger` checkpoint request
+    /// (OpenAI Responses only; Azure, xAI and compatible Responses routes do
+    /// not inherit the trigger).
+    pub fn supports_compaction_trigger(&self) -> bool {
+        self.protocol == ProviderProtocol::OpenAiResponses
+            && !responses::is_xai_responses(&self.config)
+            && !is_azure_responses(&self.config)
+    }
+
+    fn responses_body_for_compaction(
+        &self,
+        messages: &[ChatMessage],
+        tools: &[Value],
+        temperature: f64,
+        session: ProviderSession<'_>,
+    ) -> Result<Value, ProviderError> {
+        let projected = stark_contract::model_tool::project_specs(tools, &self.config.model);
+        let (lowered_tools, customs) = responses::lower_tools(&projected, &self.freeform);
+        responses::build_body(&responses::RequestBody {
+            config: &self.config,
+            messages,
+            tools: &lowered_tools,
+            customs: &customs,
+            temperature,
+            effort: session.reasoning_effort,
+            verbosity: session.text_verbosity,
+            max_output_tokens: session.max_tokens,
+            cache: cache::CacheSetting::from_ttl(session.cache_ttl),
+            affinity: Some(session.affinity),
+            native: session.native,
+        })
+    }
+
+    /// Explicit `/responses/compact` replacement window.
+    pub async fn compact_endpoint(
+        &self,
+        messages: &[ChatMessage],
+        tools: &[Value],
+        session: ProviderSession<'_>,
+    ) -> Result<CompactionResponse, ProviderError> {
+        if !self.supports_compaction_endpoint() {
+            return Err(ProviderError::HttpStatus {
+                status: 400,
+                body: format!(
+                    "Native compaction is not supported for {}/{}",
+                    self.config.mode,
+                    self.protocol.as_str()
+                ),
+                retry_after: None,
+            });
+        }
+        if !self.config.has_key() {
+            return Err(ProviderError::MissingApiKey);
+        }
+        let body = self.responses_body_for_compaction(messages, tools, 0.0, session)?;
+        let mut body = responses::compact_endpoint_body(body)?;
+        let headers = self.protocol.headers(&self.config, &body, Some(session));
+        let endpoint = format!(
+            "{}/compact",
+            responses::endpoint(&self.config).trim_end_matches('/')
+        );
+        let mut max_output = None;
+        let response = send_provider_request(
+            &self.client,
+            self.protocol,
+            &self.config,
+            &endpoint,
+            &headers,
+            &mut body,
+            &mut max_output,
+            session.native,
+        )
+        .await?;
+        let text = response.text().await.map_err(ProviderError::from)?;
+        responses::parse_compaction_body(&text, &self.config)
+    }
+
+    /// In-band `compaction_trigger` checkpoint request.
+    pub async fn compact_trigger(
+        &self,
+        messages: &[ChatMessage],
+        tools: &[Value],
+        session: ProviderSession<'_>,
+    ) -> Result<CompactionCheckpointResponse, ProviderError> {
+        if !self.supports_compaction_trigger() {
+            return Err(ProviderError::HttpStatus {
+                status: 400,
+                body: format!(
+                    "Native compaction trigger is not supported for {}/{}",
+                    self.config.mode,
+                    self.protocol.as_str()
+                ),
+                retry_after: None,
+            });
+        }
+        if !self.config.has_key() {
+            return Err(ProviderError::MissingApiKey);
+        }
+        let body = self.responses_body_for_compaction(messages, tools, 0.0, session)?;
+        let mut body = responses::compact_trigger_body(body)?;
+        let headers = self.protocol.headers(&self.config, &body, Some(session));
+        let endpoint = responses::endpoint(&self.config);
+        let mut max_output = None;
+        let response = send_provider_request(
+            &self.client,
+            self.protocol,
+            &self.config,
+            &endpoint,
+            &headers,
+            &mut body,
+            &mut max_output,
+            session.native,
+        )
+        .await?;
+        let mut parser = responses::ResponsesCheckpointParser::new(self.config.mode.clone());
+        let mut events = response.bytes_stream().eventsource();
+        let idle = stream_idle_timeout();
+        loop {
+            let next = match tokio::time::timeout(idle, events.next()).await {
+                Err(_) => {
+                    return Err(ProviderError::stream(format!(
+                        "no data from the provider for {}s (stream stalled or connection lagging)",
+                        idle.as_secs()
+                    )));
+                }
+                Ok(None) => break,
+                Ok(Some(Err(error))) => {
+                    return Err(ProviderError::stream(format!(
+                        "connection lost mid-stream: {error}"
+                    )));
+                }
+                Ok(Some(Ok(event))) => event,
+            };
+            if !responses::accepts_sse_frame(&next.event, &next.data) {
+                continue;
+            }
+            if parser.parse_event(&next.data)? {
+                break;
+            }
+        }
+        parser.finish()
+    }
+
     pub async fn complete_text_for_session(
         &self,
         messages: &[ChatMessage],
@@ -3874,7 +4078,7 @@ async fn send_provider_request(
         }
         let send_result = if protocol == ProviderProtocol::BedrockConverse {
             let payload = serde_json::to_vec(&*body)?;
-            let auth = bedrock::resolve_request_auth(config, native)?;
+            let auth = bedrock::resolve_request_auth_async(client, config, native).await?;
             let mut request = request;
             match auth {
                 bedrock::RequestAuth::Bearer(token) => {

@@ -303,7 +303,18 @@ upstream media lowering
 `detail` metadata, plus xAI video file lowering), generated assistant media
 replay as portable image input, and maps `response.*` item and
 tool-argument deltas, merged usage, errors and completed/incomplete stop
-reasons into the same canonical events. Reasoning
+reasons into the same canonical events. Native compaction resolves from
+provider/model/variant `settings.compaction.type = "native"` (native uses the
+session model and skips the compaction-agent summary override): OpenAI/Azure/xAI
+Responses call `POST /responses/compact` with the compact body contract
+(developer system echo dropped, replacement messages and reasoning/media
+metadata decoded, encrypted checkpoint parts replayed), while only OpenAI
+Responses also uses streamed `compaction_trigger` checkpoints (one encrypted
+checkpoint, response-id validation, retained recent user/automation messages
+from local history). The installed window persists as `{messages: [...]}` in
+the compaction record and replays on the producing provider/model; in-band
+compaction parts (`id`/`encrypted` for Responses, `text` for Anthropic) persist
+through rollout history, session content blocks and provider replay. Reasoning
 parts persist their flat provider-native replay state in rollouts and history
 and are replayed only for the producing provider/model/route (upstream
 `canReplay`); OpenAI Chat replays readable reasoning as `reasoning_content`
@@ -347,16 +358,18 @@ signature/redacted replay. Bedrock auth mode, region and static credentials
 resolve from model native settings (`auth`, `region`, `profile`,
 `credentials`) with bearer/credential-chain fallback from
 `AWS_BEARER_TOKEN_BEDROCK`, `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`/
-`AWS_SESSION_TOKEN`, `AWS_REGION`/`AWS_DEFAULT_REGION`, and the shared
-credentials file; base URL `${AWS_REGION}` placeholders and the default
-regional endpoint resolve from the same region. Automatic `cachePoint`
+`AWS_SESSION_TOKEN`, `AWS_REGION`/`AWS_DEFAULT_REGION`, the shared
+credentials/config files, web-identity STS tokens, `credential_process`,
+source-profile/credential-source role assumption, the SSO token cache,
+container credentials and EC2 instance metadata; base URL `${AWS_REGION}`
+placeholders and the default regional endpoint resolve from the same region.
+Automatic `cachePoint`
 markers follow the model-id capability policy with optional TTL. Generation
 options and `toolChoice` lower from model native settings (`topP` and
 `stopSequences` in `inferenceConfig`, `top_k` in
 `additionalModelRequestFields`, and Converse `toolConfig.toolChoice` with
 `none` omitting the choice while keeping tools). Explicit cache
-hints/declared target opt-ins and
-web-identity/SSO/container/IMDS credential providers remain unrepresented.
+hints/declared target opt-ins remain unrepresented.
 Unknown kinds are reported as config issues and fall back to OpenAI Chat.
 
 `ImagePart` carries an optional declared `mime_type` (persisted in history,

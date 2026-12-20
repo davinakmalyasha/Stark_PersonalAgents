@@ -4366,6 +4366,25 @@ fn rollout_event(line: &stark_store::rollout::RolloutLine) -> (&'static str, Str
                 "delta",
                 json!({"kind": "tool_finished", "tool": name, "id": call_id, "ok": !is_error, "preview": output.chars().take(300).collect::<String>()}).to_string(),
             ),
+            ResponseItemPayload::Compaction {
+                provider,
+                id,
+                text,
+                encrypted,
+            } => {
+                let mut data = json!({"kind": "compaction", "provider": provider});
+                if let Some(id) = id {
+                    data["id"] = json!(id);
+                }
+                if let Some(encrypted) = encrypted {
+                    data["encrypted"] = json!(encrypted);
+                } else {
+                    data["text"] = text
+                        .as_ref()
+                        .map_or(Value::Null, |text| json!(text));
+                }
+                ("delta", data.to_string())
+            }
         },
         RolloutItem::EventMsg { payload } => match payload {
             EventMsgPayload::Error { message, .. } => ("error", json!({"message": message}).to_string()),
@@ -9001,6 +9020,48 @@ fn map_rollout_messages_from_lines(
                         last_assistant = None;
                     }
                     _ => {}
+                }
+            }
+            RolloutItem::ResponseItem {
+                payload:
+                    ResponseItemPayload::Compaction {
+                        provider,
+                        id: compaction_id,
+                        text,
+                        encrypted,
+                    },
+                ..
+            } => {
+                let mut part = json!({"type": "compaction", "provider": provider});
+                if let Some(id) = compaction_id {
+                    part["id"] = json!(id);
+                }
+                if let Some(encrypted) = encrypted {
+                    part["encrypted"] = json!(encrypted);
+                } else {
+                    part["text"] = text.as_ref().map_or(Value::Null, |text| json!(text));
+                }
+                match last_assistant {
+                    Some(idx) => {
+                        if let Some(content) = messages[idx]["content"].as_array_mut() {
+                            content.push(part);
+                        }
+                    }
+                    None => {
+                        let mut message = json!({
+                            "id": format!("m{ordinal}"),
+                            "sessionID": chat_id,
+                            "type": "assistant",
+                            "time": {"created": created},
+                            "cost": 0f64,
+                            "content": [part],
+                        });
+                        if let Some(agent) = &current_agent {
+                            message["agent"] = json!(agent);
+                        }
+                        messages.push(message);
+                        last_assistant = Some(messages.len() - 1);
+                    }
                 }
             }
             RolloutItem::ResponseItem {

@@ -2236,21 +2236,51 @@ pub fn estimate_prompt_tokens(text: &str) -> usize {
 /// only the remembered context window is known — upstream's unknown-window
 /// handling then applies.
 fn compaction_model_for(ctx: &RunContext) -> compaction::CompactionModel {
-    // Configured compaction agent model wins (upstream compaction
-    // agent override); the session model is the fallback. The
-    // override applies on the session provider client.
-    let override_model = stark_config::ConfigStore::open(ctx.store.harness_root())
-        .agent("compaction")
-        .and_then(|file| {
-            file.model.clone().map(|model| match file.provider {
-                Some(provider) if !model.contains('/') => format!("{provider}/{model}"),
-                _ => model,
+    // Upstream `selectModel`: native compaction is decided by the session
+    // model and ignores the compaction agent model override. For summaries a
+    // configured compaction agent model wins; the session model is fallback.
+    let session_lookup = {
+        let parts = crate::plugins::parse_model_ref(&ctx.model);
+        if parts.provider_id.is_empty() {
+            let mode = ctx.provider.config().mode.trim();
+            if !mode.is_empty() {
+                crate::plugins::parse_model_ref(&format!("{mode}/{}", ctx.model))
+            } else {
+                parts
+            }
+        } else {
+            parts
+        }
+    };
+    let session_info =
+        crate::plugins::resolve_model_info(ctx.store.harness_root(), &session_lookup);
+    let native = session_info.compaction.as_deref() == Some("native");
+    let override_model = if native {
+        None
+    } else {
+        stark_config::ConfigStore::open(ctx.store.harness_root())
+            .agent("compaction")
+            .and_then(|file| {
+                file.model.clone().map(|model| match file.provider {
+                    Some(provider) if !model.contains('/') => format!("{provider}/{model}"),
+                    _ => model,
+                })
             })
-        });
-    let model_string = override_model.clone().unwrap_or_else(|| ctx.model.clone());
-    let (ref_id, provider_id, variant) = match override_model {
+    };
+    let (ref_id, provider_id, variant, info) = match override_model {
         Some(model) => {
             let parts = crate::plugins::parse_model_ref(&model);
+            let lookup = if parts.provider_id.is_empty() {
+                let mode = ctx.provider.config().mode.trim();
+                if !mode.is_empty() {
+                    crate::plugins::parse_model_ref(&format!("{mode}/{model}"))
+                } else {
+                    parts.clone()
+                }
+            } else {
+                parts.clone()
+            };
+            let info = crate::plugins::resolve_model_info(ctx.store.harness_root(), &lookup);
             (
                 parts.id,
                 if parts.provider_id.is_empty() {
@@ -2259,24 +2289,16 @@ fn compaction_model_for(ctx: &RunContext) -> compaction::CompactionModel {
                     parts.provider_id
                 },
                 parts.variant,
+                info,
             )
         }
-        None => (ctx.model.clone(), "stark-rs".to_string(), None),
+        None => (
+            ctx.model.clone(),
+            "stark-rs".to_string(),
+            None,
+            session_info,
+        ),
     };
-    let lookup = {
-        let parts = crate::plugins::parse_model_ref(&model_string);
-        if parts.provider_id.is_empty() {
-            let mode = ctx.provider.config().mode.trim();
-            if !mode.is_empty() {
-                crate::plugins::parse_model_ref(&format!("{mode}/{model_string}"))
-            } else {
-                parts
-            }
-        } else {
-            parts
-        }
-    };
-    let info = crate::plugins::resolve_model_info(ctx.store.harness_root(), &lookup);
     compaction::CompactionModel {
         limit: compaction::ModelLimit {
             context: stark_providers::context_window(&ref_id).unwrap_or(0),
@@ -2288,7 +2310,7 @@ fn compaction_model_for(ctx: &RunContext) -> compaction::CompactionModel {
         variant,
         cache_ttl: info.cache_ttl,
         native_options: info.native_options,
-        native: false,
+        native,
     }
 }
 
@@ -3262,23 +3284,22 @@ async fn run_agent_inner(
             let mut attempt = 0u64;
             timing.begin_phase(turn_timing::Phase::Sampling);
             loop {
-                match ctx
-                    .provider
-                    .stream_chat_for_session(
-                        request_messages,
-                        &tool_specs,
-                        ctx.temperature,
-                        ProviderSession {
-                            session_id: &ctx.chat_id,
-                            affinity: &affinity,
-                            reasoning_effort: ctx.thinking(),
-                            max_tokens: None,
-                            text_verbosity: text_verbosity.as_deref(),
-                            native: native_options.as_ref(),
-                            cache_ttl: cache_ttl.as_deref(),
-                        },
-                    )
-                    .await
+                match boxed_stream_chat(
+                    &ctx.provider,
+                    request_messages,
+                    &tool_specs,
+                    ctx.temperature,
+                    ProviderSession {
+                        session_id: &ctx.chat_id,
+                        affinity: &affinity,
+                        reasoning_effort: ctx.thinking(),
+                        max_tokens: None,
+                        text_verbosity: text_verbosity.as_deref(),
+                        native: native_options.as_ref(),
+                        cache_ttl: cache_ttl.as_deref(),
+                    },
+                )
+                .await
                 {
                     Ok(stream) => break stream,
                     Err(error) => {
@@ -3738,8 +3759,18 @@ async fn run_agent_inner(
                     &parts.metadata_key,
                     native.map(|native| *native),
                 ),
-                Ok(ProviderEvent::Compaction { provider, text }) => {
-                    *step_compaction = Some(ChatCompaction { provider, text });
+                Ok(ProviderEvent::Compaction {
+                    provider,
+                    id,
+                    text,
+                    encrypted,
+                }) => {
+                    *step_compaction = Some(ChatCompaction {
+                        provider,
+                        id,
+                        text,
+                        encrypted,
+                    });
                 }
                 Ok(ProviderEvent::Media(_)) => {
                     // Upstream's session runner does not persist provider
@@ -4129,6 +4160,27 @@ async fn run_agent_inner(
                 );
             }
             let step_compaction = step_compaction.take();
+            if let Some(compaction) = &step_compaction {
+                record_step_compaction(&ctx, rollout.as_mut(), &mut entries, compaction).await;
+                if final_text.is_empty() {
+                    let _ = ctx
+                        .store
+                        .append_session_entry_for(
+                            &ctx.workspace_id,
+                            &ctx.workspace,
+                            &ctx.chat_id,
+                            json!({
+                                "type": "message",
+                                "role": "assistant",
+                                "content": [compaction_block_json(compaction)],
+                                "provider": "stark-rs",
+                                "model": ctx.model.clone(),
+                                "stop_reason": finish_reason,
+                            }),
+                        )
+                        .await;
+                }
+            }
             if !final_text.is_empty() || !reasoning_parts.is_empty() || step_compaction.is_some() {
                 messages.push(
                     ChatMessage::assistant(&final_text)
@@ -4489,11 +4541,8 @@ async fn run_agent_inner(
         let mut assistant_blocks = Vec::new();
         let step_compaction = step_compaction.take();
         if let Some(compaction) = &step_compaction {
-            assistant_blocks.push(json!({
-                "type": "compaction",
-                "provider": compaction.provider,
-                "text": compaction.text,
-            }));
+            record_step_compaction(&ctx, rollout.as_mut(), &mut entries, compaction).await;
+            assistant_blocks.push(compaction_block_json(compaction));
         }
         if !assistant_text.is_empty() {
             assistant_blocks.push(json!({"type": "text", "text": assistant_text}));
@@ -4638,10 +4687,7 @@ async fn run_agent_inner(
                 group_futures.push(async move {
                     let mut out = Vec::new();
                     for (index, name, args, call_tools) in work {
-                        out.push((
-                            index,
-                            stark_tools::dispatch(&name, &args, &call_tools).await,
-                        ));
+                        out.push((index, boxed_tool_dispatch(&name, &args, &call_tools).await));
                     }
                     out
                 });
@@ -4940,7 +4986,7 @@ async fn run_agent_inner(
             {
                 // Plan-review approval (replaces exit_plan_mode): when the
                 // tool result carries [PLAN APPROVED], flip plan -> build.
-                let outcome = stark_tools::dispatch(&call.function.name, &args, &tools).await;
+                let outcome = boxed_tool_dispatch(&call.function.name, &args, &tools).await;
                 maybe_flip_plan_mode(&ctx, &mode, &outcome).await;
                 outcome
             } else if call.function.name.starts_with("console_watch_") {
@@ -4952,10 +4998,10 @@ async fn run_agent_inner(
                 }
                 match crate::dispatch_server_tool(&call.function.name, envelope).await {
                     Some(outcome) => outcome,
-                    None => stark_tools::dispatch(&call.function.name, &args, &tools).await,
+                    None => boxed_tool_dispatch(&call.function.name, &args, &tools).await,
                 }
             } else {
-                stark_tools::dispatch(&call.function.name, &args, &tools).await
+                boxed_tool_dispatch(&call.function.name, &args, &tools).await
             };
             // Console shell auto-watch (upstream execute.after hook):
             // completed shell commands that started something worth
@@ -5268,6 +5314,64 @@ async fn maybe_flip_plan_mode(ctx: &RunContext, mode: &str, outcome: &ToolOutcom
     if mode == "plan" && !outcome.is_error && outcome.content.contains("[PLAN APPROVED]") {
         let _ = ctx.store.set_chat_mode(&ctx.chat_id, "build").await;
     }
+}
+
+/// Boxes the provider sampling future so its large protocol state machine is
+/// heap-allocated instead of inflating `run_agent_inner`'s debug stack frame
+/// (the nested subagent test runs two runner frames on a 2 MiB test thread).
+fn boxed_stream_chat<'a>(
+    provider: &'a Provider,
+    messages: &'a [ChatMessage],
+    tools: &'a [Value],
+    temperature: f64,
+    session: ProviderSession<'a>,
+) -> Pin<Box<dyn Future<Output = Result<EventStream, ProviderError>> + Send + 'a>> {
+    Box::pin(provider.stream_chat_for_session(messages, tools, temperature, session))
+}
+
+/// Boxes tool dispatch (a large future covering every tool implementation).
+fn boxed_tool_dispatch<'a>(
+    name: &'a str,
+    args: &'a Value,
+    ctx: &'a stark_tools::ToolContext,
+) -> Pin<Box<dyn Future<Output = stark_tools::ToolOutcome> + Send + 'a>> {
+    Box::pin(stark_tools::dispatch(name, args, ctx))
+}
+
+fn compaction_block_json(compaction: &ChatCompaction) -> Value {
+    let mut block = json!({
+        "type": "compaction",
+        "provider": compaction.provider,
+        "text": compaction.text,
+    });
+    if let Some(id) = &compaction.id {
+        block["id"] = json!(id);
+    }
+    if let Some(encrypted) = &compaction.encrypted {
+        block["encrypted"] = json!(encrypted);
+    }
+    block
+}
+
+async fn record_step_compaction(
+    ctx: &RunContext,
+    writer: Option<&mut stark_store::rollout::RolloutWriter>,
+    entries: &mut Vec<crate::history::Entry>,
+    compaction: &ChatCompaction,
+) {
+    let seq = if let Some(writer) = writer {
+        rollout_trace::record_compaction_part(&ctx.store, writer, &ctx.chat_id, compaction).await
+            as i64
+    } else {
+        entries.last().map(|entry| entry.seq + 1).unwrap_or(1)
+    };
+    entries.push(crate::history::Entry {
+        id: format!("m{seq}"),
+        seq,
+        time_ms: chrono::Utc::now().timestamp_millis(),
+        origin: None,
+        kind: crate::history::EntryKind::CompactionPart(Box::new(compaction.clone())),
+    });
 }
 
 pub fn run_agent(
@@ -6543,7 +6647,11 @@ async fn publish_compaction_completed(
             reason: reason.to_string(),
             summary: data.text.clone(),
             keep_id: data.keep_id.clone(),
-            recent: Some(recent),
+            recent: if data.native.is_some() {
+                None
+            } else {
+                Some(recent)
+            },
             model: Some(crate::history::ModelRef::parse(&compaction_model_string(
                 ctx,
             ))),

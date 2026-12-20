@@ -85,6 +85,8 @@ pub struct ModelInfoLite {
     pub cache_warming: Option<Value>,
     /// Upstream `model.options.native` resolved from model + variant settings.
     pub native_options: Option<Value>,
+    /// Resolved `settings.compaction.type` (provider -> model -> variant).
+    pub compaction: Option<String>,
 }
 
 /// Provider connection settings that live on provider config rather than in
@@ -165,6 +167,14 @@ fn model_native_options(model: &stark_config::ModelSpec, variant: Option<&str>) 
     (!merged.is_empty()).then_some(Value::Object(merged))
 }
 
+fn settings_compaction(settings: Option<&Value>) -> Option<String> {
+    settings
+        .and_then(|value| value.get("compaction"))
+        .and_then(|value| value.get("type"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
 fn settings_text_verbosity(settings: Option<&Value>) -> Option<String> {
     settings
         .and_then(|value| value.get("textVerbosity"))
@@ -178,14 +188,19 @@ pub fn resolve_model_info(harness_root: &Path, parts: &ModelRefParts) -> ModelIn
         for model in spec.models.values() {
             if model.matches(&parts.id) || model.id == parts.id {
                 let settings = model.settings.as_ref();
-                let variant_tv = parts.variant.as_ref().and_then(|variant| {
+                let variant_settings = parts.variant.as_ref().and_then(|variant| {
                     model
                         .variants
                         .iter()
                         .find(|item| item.id == *variant)
-                        .and_then(|item| settings_text_verbosity(item.settings.as_ref()))
+                        .map(|item| item.settings.as_ref())
                 });
+                let variant_tv = variant_settings.and_then(settings_text_verbosity);
                 let cache = settings.and_then(|value| value.get("cache"));
+                let compaction = variant_settings
+                    .and_then(settings_compaction)
+                    .or_else(|| settings_compaction(settings))
+                    .or_else(|| settings_compaction(spec.settings.as_ref()));
                 return ModelInfoLite {
                     name: if model.label.is_empty() {
                         model.id.clone()
@@ -203,6 +218,7 @@ pub fn resolve_model_info(harness_root: &Path, parts: &ModelRefParts) -> ModelIn
                         .map(str::to_string),
                     cache_warming: cache.and_then(|value| value.get("warming")).cloned(),
                     native_options: model_native_options(model, parts.variant.as_deref()),
+                    compaction,
                 };
             }
         }

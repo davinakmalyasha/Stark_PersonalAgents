@@ -13,9 +13,10 @@
 //! synthesized interrupted result so OpenAI-format providers accept the
 //! transcript (upstream drops unran calls on a cut tail instead).
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use stark_providers::{
-    ChatMessage, HostedToolResult, ImagePart, NativeContent, ReasoningPart, ToolCall,
+    ChatCompaction, ChatMessage, HostedToolResult, ImagePart, NativeContent, ReasoningPart,
+    ToolCall, js_json,
 };
 use stark_store::rollout::{
     EventMsgPayload, ResponseItemPayload, RolloutItem, RolloutLine, TokenUsagePayload,
@@ -200,6 +201,8 @@ pub enum EntryKind {
         metadata: Option<Value>,
     },
     Compaction(CompactionEntry),
+    /// In-band provider compaction part in an assistant message.
+    CompactionPart(Box<ChatCompaction>),
 }
 
 #[derive(Clone, Debug)]
@@ -619,6 +622,27 @@ pub fn entries_from_rollout(lines: &[RolloutLine]) -> Vec<Entry> {
                     .and_then(Value::as_str)
                     == Some("instructions");
                 match payload {
+                    ResponseItemPayload::Compaction {
+                        provider,
+                        id,
+                        text,
+                        encrypted,
+                    } => {
+                        assistant_open = false;
+                        pending_reasoning.clear();
+                        entries.push(Entry {
+                            id: format!("m{seq}"),
+                            seq,
+                            time_ms,
+                            origin: origin_from_metadata(metadata.as_ref()),
+                            kind: EntryKind::CompactionPart(Box::new(ChatCompaction {
+                                provider: provider.clone(),
+                                id: id.clone(),
+                                text: text.clone(),
+                                encrypted: encrypted.clone(),
+                            })),
+                        });
+                    }
                     ResponseItemPayload::Message {
                         role,
                         content,
@@ -1005,8 +1029,9 @@ fn native_replayable(compaction: &CompactionEntry, boundary: &Boundary) -> bool 
 }
 
 fn decodes_native_window(native: Option<&Value>) -> bool {
-    // A native window replays only as an array of provider messages.
-    native.is_some_and(|value| value.is_array())
+    // Upstream stores `{messages: [...]}`; early Stark rows stored the array
+    // directly. Both replay when every message decodes.
+    native.is_some_and(|value| decode_native_window(value).is_some())
 }
 
 fn latest_compaction_index(
@@ -1195,7 +1220,7 @@ fn image_label(image: &ImagePart) -> String {
 /// One entry as the recent, verbatim part of a summary shows it.
 pub fn recent_text(entry: &Entry) -> Option<String> {
     match &entry.kind {
-        EntryKind::Compaction(_) | EntryKind::System { .. } => None,
+        EntryKind::Compaction(_) | EntryKind::CompactionPart(_) | EntryKind::System { .. } => None,
         EntryKind::User { text, images } => {
             let mut lines = vec![format!("[User]: {text}")];
             lines.extend(images.iter().map(image_label));
@@ -1283,24 +1308,470 @@ pub fn checkpoint_text(compaction: &CompactionEntry) -> String {
     parts.join("\n")
 }
 
-fn native_messages(compaction: &CompactionEntry) -> Option<Vec<ChatMessage>> {
-    let window = compaction.native.as_ref()?.as_array()?;
-    let mut out = Vec::new();
-    for item in window {
-        let role = item.get("role")?.as_str()?;
-        let content = content_text(item.get("content").unwrap_or(&Value::Null));
-        out.push(match role {
-            "assistant" => ChatMessage::assistant(content),
-            "tool" => ChatMessage::tool(
-                item.get("tool_call_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default(),
-                content,
-            ),
-            _ => ChatMessage::user(content),
+fn encode_media_asset(image: &ImagePart) -> Value {
+    let raw = image.url.trim();
+    let declared = image.mime_type.clone();
+    if let Some(rest) = raw.strip_prefix("data:")
+        && let Some((header, data)) = rest.split_once(',')
+    {
+        let mime = declared
+            .or_else(|| header.split(';').next().map(str::to_string))
+            .unwrap_or_else(|| "application/octet-stream".to_string());
+        return json!({"source": {"type": "base64", "data": data, "mediaType": mime}});
+    }
+    if raw.starts_with("http://") || raw.starts_with("https://") || raw.contains("://") {
+        let mut source = serde_json::Map::new();
+        source.insert("type".to_string(), json!("url"));
+        source.insert("url".to_string(), json!(raw));
+        if let Some(mime) = declared {
+            source.insert("mediaType".to_string(), json!(mime));
+        }
+        return json!({"source": Value::Object(source)});
+    }
+    json!({
+        "source": {
+            "type": "base64",
+            "data": raw,
+            "mediaType": declared.unwrap_or_else(|| "application/octet-stream".to_string()),
+        }
+    })
+}
+
+fn encode_media_part(image: &ImagePart) -> Value {
+    let mut part = serde_json::Map::new();
+    part.insert("type".to_string(), json!("media"));
+    part.insert("media".to_string(), encode_media_asset(image));
+    if !image.note.is_empty() {
+        part.insert("filename".to_string(), json!(image.note));
+    }
+    if let Some(native) = &image.native
+        && let Some(value) = &native.native
+    {
+        let key = native
+            .metadata_key
+            .clone()
+            .or_else(|| native.provider.clone())
+            .unwrap_or_else(|| "stark".to_string());
+        part.insert("native".to_string(), json!({key: value}));
+    }
+    Value::Object(part)
+}
+
+fn encode_compaction_part(compaction: &ChatCompaction) -> Value {
+    let mut object = serde_json::Map::new();
+    object.insert("type".to_string(), json!("compaction"));
+    object.insert("provider".to_string(), json!(compaction.provider));
+    if let Some(id) = &compaction.id {
+        object.insert("id".to_string(), json!(id));
+    }
+    if let Some(encrypted) = &compaction.encrypted {
+        object.insert("encrypted".to_string(), json!(encrypted));
+    } else {
+        object.insert(
+            "text".to_string(),
+            compaction.text.clone().map_or(Value::Null, Value::String),
+        );
+    }
+    Value::Object(object)
+}
+
+fn encode_native_part_native(native: &NativeContent) -> Option<Value> {
+    let value = native.native.as_ref()?;
+    let key = native
+        .metadata_key
+        .clone()
+        .or_else(|| native.provider.clone())
+        .unwrap_or_else(|| "stark".to_string());
+    Some(json!({key: value}))
+}
+
+/// Encodes canonical provider messages into upstream `Message` JSON for a
+/// native compaction replacement window.
+pub(crate) fn encode_native_messages(messages: &[ChatMessage]) -> Value {
+    let encoded: Vec<Value> = messages
+        .iter()
+        .map(|message| {
+            let role = message.role.as_str();
+            let mut content: Vec<Value> = Vec::new();
+            match role {
+                "assistant" => {
+                    for part in &message.reasoning {
+                        let mut object = serde_json::Map::new();
+                        object.insert("type".to_string(), json!("reasoning"));
+                        object.insert("text".to_string(), json!(part.text));
+                        if let Some(value) = &part.native
+                            && value.as_object().is_some()
+                        {
+                            // NativeMetadata keyed by route metadataKey.
+                            let key = part
+                                .metadata_key
+                                .clone()
+                                .or_else(|| part.provider.clone())
+                                .unwrap_or_else(|| "stark".to_string());
+                            object.insert("native".to_string(), json!({key: value}));
+                        }
+                        content.push(Value::Object(object));
+                    }
+                    if let Some(compaction) = &message.compaction {
+                        content.push(encode_compaction_part(compaction));
+                    }
+                    if let Some(text) = message.content.as_deref()
+                        && !text.is_empty()
+                    {
+                        content.push(json!({"type": "text", "text": text}));
+                    }
+                    for image in &message.images {
+                        content.push(encode_media_part(image));
+                    }
+                    if let Some(calls) = &message.tool_calls {
+                        for call in calls {
+                            let input: Value = if call.function.arguments.trim().is_empty() {
+                                json!({})
+                            } else {
+                                serde_json::from_str(&call.function.arguments)
+                                    .unwrap_or_else(|_| json!({}))
+                            };
+                            let mut object = serde_json::Map::new();
+                            object.insert("type".to_string(), json!("tool-call"));
+                            object.insert("id".to_string(), json!(call.id));
+                            object.insert("name".to_string(), json!(call.function.name));
+                            object.insert("input".to_string(), input);
+                            if let Some(native) = call
+                                .native
+                                .as_ref()
+                                .and_then(encode_native_part_native)
+                            {
+                                object.insert("native".to_string(), native);
+                            }
+                            if call.provider_executed {
+                                object.insert("providerExecuted".to_string(), json!(true));
+                            }
+                            content.push(Value::Object(object));
+                            if let Some(result) = &call.hosted_result {
+                                let result_value = json!({
+                                    "type": result.result_type.clone().unwrap_or_else(|| "json".to_string()),
+                                    "value": result.content,
+                                });
+                                let mut result_part = serde_json::Map::new();
+                                result_part.insert("type".to_string(), json!("tool-result"));
+                                result_part.insert("id".to_string(), json!(call.id));
+                                result_part.insert("name".to_string(), json!(call.function.name));
+                                result_part.insert("result".to_string(), result_value);
+                                if call.provider_executed {
+                                    result_part.insert("providerExecuted".to_string(), json!(true));
+                                }
+                                content.push(Value::Object(result_part));
+                            }
+                        }
+                    }
+                }
+                "tool" => {
+                    let mut result_part = serde_json::Map::new();
+                    result_part.insert("type".to_string(), json!("tool-result"));
+                    result_part.insert(
+                        "id".to_string(),
+                        json!(message.tool_call_id.clone().unwrap_or_default()),
+                    );
+                    result_part.insert(
+                        "name".to_string(),
+                        json!(message.name.clone().unwrap_or_default()),
+                    );
+                    result_part.insert(
+                        "result".to_string(),
+                        json!({"type": "text", "value": message.content.clone().unwrap_or_default()}),
+                    );
+                    content.push(Value::Object(result_part));
+                }
+                _ => {
+                    if let Some(text) = message.content.as_deref()
+                        && !text.is_empty()
+                    {
+                        content.push(json!({"type": "text", "text": text}));
+                    }
+                    for image in &message.images {
+                        content.push(encode_media_part(image));
+                    }
+                }
+            }
+            json!({"role": role, "content": content})
+        })
+        .collect();
+    Value::Array(encoded)
+}
+
+fn decode_media_part(part: &Value) -> Option<ImagePart> {
+    let media = part.get("media")?;
+    let source = media.get("source")?.as_object()?;
+    let kind = source.get("type").and_then(Value::as_str)?;
+    let mime = source
+        .get("mediaType")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let url = match kind {
+        "base64" | "bytes" => {
+            let data = source.get("data").and_then(Value::as_str)?;
+            format!(
+                "data:{};base64,{data}",
+                mime.as_deref().unwrap_or("application/octet-stream")
+            )
+        }
+        "url" => source.get("url").and_then(Value::as_str)?.to_string(),
+        "ref" => source.get("id").and_then(Value::as_str)?.to_string(),
+        _ => return None,
+    };
+    let mut image = ImagePart::new(
+        url,
+        part.get("filename")
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+    );
+    image.mime_type = mime;
+    if let Some(native) = part.get("native").and_then(Value::as_object)
+        && let Some((key, value)) = native.iter().next()
+    {
+        image.native = Some(NativeContent {
+            native: Some(value.clone()),
+            provider: None,
+            model: None,
+            metadata_key: Some(key.clone()),
         });
     }
+    Some(image)
+}
+
+fn decode_reasoning_part(part: &Value) -> Option<ReasoningPart> {
+    let text = part.get("text").and_then(Value::as_str)?.to_string();
+    let native = part.get("native").and_then(Value::as_object);
+    if let Some((key, value)) = native.and_then(|map| map.iter().next()) {
+        Some(ReasoningPart {
+            text,
+            native: Some(value.clone()),
+            native_start: Some(value.clone()),
+            provider: None,
+            model: None,
+            metadata_key: Some(key.clone()),
+        })
+    } else {
+        Some(ReasoningPart::new(text))
+    }
+}
+
+fn decode_compaction_part(part: &Value) -> Option<ChatCompaction> {
+    let provider = part.get("provider").and_then(Value::as_str)?;
+    if provider.is_empty() {
+        return None;
+    }
+    let id = match part.get("id") {
+        None => None,
+        Some(Value::String(id)) => Some(id.clone()),
+        Some(_) => return None,
+    };
+    let encrypted = match part.get("encrypted") {
+        None => None,
+        Some(Value::String(encrypted)) => Some(encrypted.clone()),
+        Some(_) => return None,
+    };
+    let text_slot = part.get("text");
+    match (&encrypted, text_slot) {
+        (Some(_), None) => Some(ChatCompaction {
+            provider: provider.to_string(),
+            id,
+            text: None,
+            encrypted,
+        }),
+        (Some(_), Some(_)) => None,
+        (None, Some(Value::Null)) => Some(ChatCompaction {
+            provider: provider.to_string(),
+            id,
+            text: None,
+            encrypted: None,
+        }),
+        (None, Some(Value::String(text))) => Some(ChatCompaction {
+            provider: provider.to_string(),
+            id,
+            text: Some(text.clone()),
+            encrypted: None,
+        }),
+        _ => None,
+    }
+}
+
+fn native_item_messages(item: &Value) -> Option<Vec<ChatMessage>> {
+    let role = item.get("role")?.as_str()?;
+    if let Some(id) = item.get("id")
+        && !id.is_string()
+    {
+        return None;
+    }
+    let parts = item.get("content")?.as_array()?;
+    match role {
+        "assistant" => {
+            let mut text = String::new();
+            let mut reasoning = Vec::new();
+            let mut calls = Vec::new();
+            let mut images = Vec::new();
+            let mut compaction = None;
+            for part in parts {
+                let part = part.as_object()?;
+                match part.get("type").and_then(Value::as_str)? {
+                    "text" | "input_text" | "output_text" => {
+                        let value = part.get("text").and_then(Value::as_str)?;
+                        text.push_str(value);
+                    }
+                    "reasoning" => {
+                        reasoning.push(decode_reasoning_part(&Value::Object(part.clone()))?);
+                    }
+                    "compaction" => {
+                        if compaction.is_some() {
+                            return None;
+                        }
+                        compaction = Some(decode_compaction_part(&Value::Object(part.clone()))?);
+                    }
+                    "tool-call" => {
+                        let id = part.get("id").and_then(Value::as_str)?;
+                        let name = part.get("name").and_then(Value::as_str)?;
+                        let input = part.get("input").cloned()?;
+                        let mut call = ToolCall::function(id, name, js_json(&input));
+                        if let Some(native) = part.get("native").and_then(Value::as_object)
+                            && let Some((key, value)) = native.iter().next()
+                        {
+                            call.native = Some(NativeContent {
+                                native: Some(value.clone()),
+                                provider: None,
+                                model: None,
+                                metadata_key: Some(key.clone()),
+                            });
+                        }
+                        if part
+                            .get("providerExecuted")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false)
+                        {
+                            call.provider_executed = true;
+                        }
+                        calls.push(call);
+                    }
+                    "tool-result" => {
+                        let id = part.get("id").and_then(Value::as_str)?;
+                        let result = part.get("result").and_then(Value::as_object)?;
+                        let kind = result.get("type").and_then(Value::as_str)?;
+                        let value = result.get("value")?.clone();
+                        let content = match kind {
+                            "json" | "content" => js_json(&value),
+                            "text" | "error" => value
+                                .as_str()
+                                .map(str::to_string)
+                                .unwrap_or_else(|| js_json(&value)),
+                            _ => return None,
+                        };
+                        if let Some(call) = calls.iter_mut().find(|call| call.id == id) {
+                            call.hosted_result = Some(Box::new(HostedToolResult {
+                                content: json!(content),
+                                is_error: kind == "error",
+                                result_type: Some(kind.to_string()),
+                                metadata_key: None,
+                                native: None,
+                            }));
+                        }
+                    }
+                    "media" => {
+                        images.push(decode_media_part(&Value::Object(part.clone()))?);
+                    }
+                    _ => return None,
+                }
+            }
+            if calls.is_empty() {
+                let mut message = ChatMessage::assistant(text)
+                    .with_reasoning(reasoning)
+                    .with_compaction(compaction);
+                message.images = images;
+                Some(vec![message])
+            } else {
+                let mut message =
+                    ChatMessage::assistant_tool_calls((!text.is_empty()).then_some(text), calls)
+                        .with_reasoning(reasoning)
+                        .with_compaction(compaction);
+                message.images = images;
+                Some(vec![message])
+            }
+        }
+        "tool" => {
+            let mut out = Vec::new();
+            for part in parts {
+                let part = part.as_object()?;
+                if part.get("type").and_then(Value::as_str) != Some("tool-result") {
+                    return None;
+                }
+                let id = part.get("id").and_then(Value::as_str)?;
+                let name = part.get("name").and_then(Value::as_str)?;
+                let result = part.get("result").and_then(Value::as_object)?;
+                let kind = result.get("type").and_then(Value::as_str)?;
+                let value = result.get("value")?.clone();
+                let text = match kind {
+                    "json" | "content" => js_json(&value),
+                    "text" | "error" => value
+                        .as_str()
+                        .map(str::to_string)
+                        .unwrap_or_else(|| js_json(&value)),
+                    _ => return None,
+                };
+                let mut message = ChatMessage::tool(id, text);
+                message.name = Some(name.to_string());
+                out.push(message);
+            }
+            Some(out)
+        }
+        "system" => {
+            let mut text = String::new();
+            for part in parts {
+                let part = part.as_object()?;
+                match part.get("type").and_then(Value::as_str)? {
+                    "text" => text.push_str(part.get("text").and_then(Value::as_str)?),
+                    "effort" => {}
+                    _ => return None,
+                }
+            }
+            Some(vec![ChatMessage::system(text)])
+        }
+        "user" => {
+            let mut text = String::new();
+            let mut images = Vec::new();
+            for part in parts {
+                let part = part.as_object()?;
+                match part.get("type").and_then(Value::as_str)? {
+                    "text" | "input_text" | "output_text" => {
+                        text.push_str(part.get("text").and_then(Value::as_str)?);
+                    }
+                    "media" => {
+                        images.push(decode_media_part(&Value::Object(part.clone()))?);
+                    }
+                    _ => return None,
+                }
+            }
+            Some(vec![if images.is_empty() {
+                ChatMessage::user(text)
+            } else {
+                ChatMessage::user_with_images(text, images)
+            }])
+        }
+        _ => None,
+    }
+}
+
+fn decode_native_window(value: &Value) -> Option<Vec<ChatMessage>> {
+    let window = match value.get("messages") {
+        Some(Value::Array(items)) => items,
+        _ => value.as_array()?,
+    };
+    let mut out = Vec::new();
+    for item in window {
+        out.extend(native_item_messages(item)?);
+    }
     Some(out)
+}
+
+fn native_messages(compaction: &CompactionEntry) -> Option<Vec<ChatMessage>> {
+    decode_native_window(compaction.native.as_ref()?)
 }
 
 /// Translates entries into provider messages. See the module-level
@@ -1402,6 +1873,9 @@ pub fn to_llm_messages(entries: &[Entry]) -> Vec<ChatMessage> {
                     continue;
                 }
                 out.push(ChatMessage::user(checkpoint_text(compaction)));
+            }
+            EntryKind::CompactionPart(compaction) => {
+                out.push(ChatMessage::assistant("").with_compaction(Some((**compaction).clone())))
             }
         }
     }

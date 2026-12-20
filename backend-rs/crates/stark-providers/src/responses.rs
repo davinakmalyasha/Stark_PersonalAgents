@@ -23,8 +23,9 @@ use serde_json::{Map, Value, json};
 
 use crate::cache::CacheSetting;
 use crate::{
-    ChatMessage, FreeformCustom, HostedToolResult, ProviderConfig, ProviderError, ProviderEvent,
-    ProviderProtocol, ToolCall, Usage, js_json, normalize_reasoning_effort,
+    ChatCompaction, ChatMessage, CompactionCheckpointResponse, CompactionResponse, FreeformCustom,
+    HostedToolResult, ImagePart, NativeContent, ProviderConfig, ProviderError, ProviderEvent,
+    ProviderProtocol, ReasoningPart, ToolCall, Usage, js_json, normalize_reasoning_effort,
 };
 
 pub(crate) fn endpoint(config: &ProviderConfig) -> String {
@@ -457,6 +458,30 @@ pub(crate) fn build_body(input: &RequestBody<'_>) -> Result<Value, ProviderError
                 }
             }
             "assistant" => {
+                if let Some(compaction) = &message.compaction {
+                    if compaction.provider != input.config.mode
+                        || compaction
+                            .encrypted
+                            .as_deref()
+                            .is_none_or(|encrypted| encrypted.is_empty())
+                    {
+                        return Err(invalid_request(
+                            "Compaction state must be replayed to its originating provider and API",
+                        ));
+                    }
+                    let mut item = Map::new();
+                    item.insert("type".to_string(), json!("compaction"));
+                    if let Some(id) = &compaction.id
+                        && !id.is_empty()
+                    {
+                        item.insert("id".to_string(), json!(id));
+                    }
+                    item.insert(
+                        "encrypted_content".to_string(),
+                        json!(compaction.encrypted.clone().unwrap_or_default()),
+                    );
+                    items.push(Value::Object(item));
+                }
                 let mut reasoning_indices: HashMap<String, usize> = HashMap::new();
                 for part in &message.reasoning {
                     let Some(item) = lower_reasoning(part, input.config) else {
@@ -984,7 +1009,7 @@ fn responses_media_detail(
     }
 }
 
-fn is_xai_responses(config: &ProviderConfig) -> bool {
+pub(crate) fn is_xai_responses(config: &ProviderConfig) -> bool {
     matches!(
         config.mode.to_ascii_lowercase().as_str(),
         "xai" | "x-ai" | "xai-responses"
@@ -1164,6 +1189,553 @@ fn lower_image_part(
     }))
 }
 
+fn compaction_invalid(message: impl Into<String>) -> ProviderError {
+    ProviderError::InvalidOutput {
+        message: message.into(),
+        status: Some(200),
+    }
+}
+
+/// `/responses/compact` accepts the smaller `ResponsesCompaction.Body` contract.
+pub(crate) fn compact_endpoint_body(mut body: Value) -> Result<Value, ProviderError> {
+    let object = body
+        .as_object_mut()
+        .ok_or_else(|| ProviderError::HttpStatus {
+            status: 400,
+            body: "OpenAI Responses request body must be an object".to_string(),
+            retry_after: None,
+        })?;
+    let allowed = [
+        "model",
+        "input",
+        "instructions",
+        "previous_response_id",
+        "service_tier",
+        "reasoning",
+        "text",
+        "include",
+        "parallel_tool_calls",
+        "tools",
+        "prompt_cache_key",
+        "prompt_cache_retention",
+        "prompt_cache_options",
+    ];
+    object.retain(|key, _| allowed.contains(&key.as_str()));
+    Ok(body)
+}
+
+/// Trigger compaction appends a native `compaction_trigger` control item
+/// to the complete canonical request; tools, instructions, controls, and
+/// cache settings are preserved (upstream `OpenAIResponses.checkpointBody`).
+pub(crate) fn compact_trigger_body(mut body: Value) -> Result<Value, ProviderError> {
+    let object = body
+        .as_object_mut()
+        .ok_or_else(|| ProviderError::HttpStatus {
+            status: 400,
+            body: "OpenAI Responses request body must be an object".to_string(),
+            retry_after: None,
+        })?;
+    if let Some(input) = object.get_mut("input").and_then(Value::as_array_mut) {
+        input.push(json!({"type": "compaction_trigger"}));
+    } else {
+        return Err(ProviderError::HttpStatus {
+            status: 400,
+            body: "OpenAI Responses checkpoint request requires an input array".to_string(),
+            retry_after: None,
+        });
+    }
+    Ok(body)
+}
+
+fn replay_media_image(url: &str, fallback_mime: &str) -> ImagePart {
+    if crate::parse_data_url(url).is_some() {
+        ImagePart::new(url, "")
+    } else {
+        // Media.url / Media.base64 both carry the fallback type; our inline
+        // helper treats a declared type with a raw string as base64 and a
+        // URL scheme as a remote source.
+        ImagePart::new(url, "").with_mime_type(fallback_mime)
+    }
+}
+
+fn scoped_detail(detail: Option<&str>, config: &ProviderConfig) -> Option<NativeContent> {
+    detail.map(|detail| {
+        NativeContent::new(
+            json!({"detail": detail}),
+            config.mode.clone(),
+            config.model.clone(),
+            crate::metadata_key(ProviderProtocol::OpenAiResponses, config),
+        )
+    })
+}
+
+/// Parses the JSON returned by `/responses/compact`.
+pub(crate) fn parse_compaction_response(
+    value: &Value,
+    config: &ProviderConfig,
+) -> Result<CompactionResponse, ProviderError> {
+    let invalid = || compaction_invalid("Invalid compaction response");
+    let object = value.as_object().ok_or_else(invalid)?;
+    if object.get("object").and_then(Value::as_str) != Some("response.compaction") {
+        return Err(invalid());
+    }
+    let output = object
+        .get("output")
+        .and_then(Value::as_array)
+        .ok_or_else(invalid)?;
+    let metadata_key = crate::metadata_key(ProviderProtocol::OpenAiResponses, config);
+    let mut messages = Vec::new();
+    let mut saw_compaction = false;
+    for item in output {
+        let item = item.as_object().ok_or_else(invalid)?;
+        let kind = item
+            .get("type")
+            .and_then(Value::as_str)
+            .ok_or_else(invalid)?;
+        match kind {
+            "compaction" => {
+                let encrypted = item
+                    .get("encrypted_content")
+                    .and_then(Value::as_str)
+                    .ok_or_else(invalid)?;
+                let id = match item.get("id") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(id)) => Some(id.clone()),
+                    Some(_) => return Err(invalid()),
+                };
+                saw_compaction = true;
+                messages.push(ChatMessage::assistant("").with_compaction(Some(
+                    ChatCompaction::encrypted(config.mode.clone(), id, encrypted),
+                )));
+            }
+            "reasoning" => {
+                let id = match item.get("id") {
+                    None => None,
+                    Some(Value::String(id)) => Some(id.as_str()),
+                    Some(_) => return Err(invalid()),
+                };
+                let summary = item
+                    .get("summary")
+                    .and_then(Value::as_array)
+                    .ok_or_else(invalid)?;
+                let encrypted = match item.get("encrypted_content") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(value)) => Some(value.as_str()),
+                    Some(_) => return Err(invalid()),
+                };
+                let summary = if summary.is_empty() {
+                    vec![String::new()]
+                } else {
+                    let mut texts = Vec::new();
+                    for part in summary {
+                        let part = part.as_object().ok_or_else(invalid)?;
+                        if part.get("type").and_then(Value::as_str) != Some("summary_text") {
+                            return Err(invalid());
+                        }
+                        let text = part
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .ok_or_else(invalid)?;
+                        texts.push(text.to_string());
+                    }
+                    texts
+                };
+                let mut native = Map::new();
+                if let Some(id) = id {
+                    native.insert("itemId".to_string(), json!(id));
+                }
+                if let Some(encrypted) = encrypted {
+                    native.insert("reasoningEncryptedContent".to_string(), json!(encrypted));
+                }
+                let native = Value::Object(native);
+                let parts: Vec<ReasoningPart> = summary
+                    .into_iter()
+                    .map(|text| {
+                        ReasoningPart::new(text)
+                            .with_native(native.clone())
+                            .with_scope(
+                                config.mode.clone(),
+                                config.model.clone(),
+                                metadata_key.clone(),
+                            )
+                    })
+                    .collect();
+                messages.push(ChatMessage::assistant("").with_reasoning(parts));
+            }
+            "message" => {
+                let role = item
+                    .get("role")
+                    .and_then(Value::as_str)
+                    .ok_or_else(invalid)?;
+                if let Some(id) = item.get("id")
+                    && !id.is_string()
+                {
+                    return Err(invalid());
+                }
+                if let Some(status) = item.get("status")
+                    && !status.is_string()
+                {
+                    return Err(invalid());
+                }
+                if let Some(phase) = item.get("phase")
+                    && !phase.is_null()
+                    && !matches!(phase.as_str(), Some("commentary" | "final_answer"))
+                {
+                    return Err(invalid());
+                }
+                if role == "developer" {
+                    continue;
+                }
+                let content = item
+                    .get("content")
+                    .and_then(Value::as_array)
+                    .filter(|content| !content.is_empty())
+                    .ok_or_else(invalid)?;
+                if role == "assistant" {
+                    let mut text = String::new();
+                    for part in content {
+                        let part = part.as_object().ok_or_else(invalid)?;
+                        let kind = part.get("type").and_then(Value::as_str);
+                        if !matches!(kind, Some("input_text" | "output_text")) {
+                            return Err(invalid());
+                        }
+                        text.push_str(
+                            part.get("text")
+                                .and_then(Value::as_str)
+                                .ok_or_else(invalid)?,
+                        );
+                    }
+                    messages.push(ChatMessage::assistant(text));
+                } else if role == "user" {
+                    let mut text = String::new();
+                    let mut images = Vec::new();
+                    for part in content {
+                        let part = part.as_object().ok_or_else(invalid)?;
+                        match part.get("type").and_then(Value::as_str) {
+                            Some("input_text" | "output_text") => {
+                                text.push_str(
+                                    part.get("text")
+                                        .and_then(Value::as_str)
+                                        .ok_or_else(invalid)?,
+                                );
+                            }
+                            Some("input_image") => {
+                                let url = part
+                                    .get("image_url")
+                                    .and_then(Value::as_str)
+                                    .ok_or_else(invalid)?;
+                                let detail = match part.get("detail") {
+                                    None => None,
+                                    Some(Value::String(value)) => Some(value.as_str()),
+                                    Some(_) => return Err(invalid()),
+                                };
+                                let mut image = replay_media_image(url, "image/*");
+                                image.native = scoped_detail(detail, config);
+                                images.push(image);
+                            }
+                            Some("input_file") => {
+                                let filename = match part.get("filename") {
+                                    None => String::new(),
+                                    Some(Value::String(value)) => value.clone(),
+                                    Some(_) => return Err(invalid()),
+                                };
+                                let detail = match part.get("detail") {
+                                    None => None,
+                                    Some(Value::String(value)) => Some(value.as_str()),
+                                    Some(_) => return Err(invalid()),
+                                };
+                                let file_url = match part.get("file_url") {
+                                    None => None,
+                                    Some(Value::String(value)) => Some(value.as_str()),
+                                    Some(Value::Null) => return Err(invalid()),
+                                    Some(_) => return Err(invalid()),
+                                };
+                                let file_data = match part.get("file_data") {
+                                    None => None,
+                                    Some(Value::String(value)) => Some(value.as_str()),
+                                    Some(_) => return Err(invalid()),
+                                };
+                                let url = match (file_url, file_data) {
+                                    (Some(url), None) | (None, Some(url)) => url,
+                                    _ => return Err(invalid()),
+                                };
+                                let mut image = replay_media_image(url, "application/octet-stream");
+                                image.note = filename;
+                                image.native = scoped_detail(detail, config);
+                                images.push(image);
+                            }
+                            _ => return Err(invalid()),
+                        }
+                    }
+                    messages.push(if images.is_empty() {
+                        ChatMessage::user(text)
+                    } else {
+                        ChatMessage::user_with_images(text, images)
+                    });
+                } else {
+                    return Err(invalid());
+                }
+            }
+            _ => return Err(invalid()),
+        }
+    }
+    if !saw_compaction {
+        return Err(compaction_invalid(
+            "Compaction response did not contain a checkpoint",
+        ));
+    }
+    let usage = match object.get("usage") {
+        None => None,
+        Some(value) if value.is_object() => Some(parse_usage(value)),
+        Some(_) => return Err(invalid()),
+    };
+    Ok(CompactionResponse { messages, usage })
+}
+
+/// Parses the raw HTTP body returned by `/responses/compact`. Malformed
+/// JSON is terminal `InvalidOutput`, not a retryable transport error.
+pub(crate) fn parse_compaction_body(
+    text: &str,
+    config: &ProviderConfig,
+) -> Result<CompactionResponse, ProviderError> {
+    let value: Value = serde_json::from_str(text)
+        .map_err(|_| compaction_invalid("Invalid compaction response"))?;
+    parse_compaction_response(&value, config)
+}
+
+/// Trigger-compaction SSE checkpoint collector (upstream
+/// `ResponsesCheckpoint`): no generation output escapes, and exactly one
+/// encrypted compaction checkpoint must be produced.
+pub(crate) struct ResponsesCheckpointParser {
+    provider: String,
+    response_id: Option<String>,
+    output_items: HashMap<u64, String>,
+    checkpoints: HashMap<String, ChatCompaction>,
+    result: Option<CompactionCheckpointResponse>,
+}
+
+impl ResponsesCheckpointParser {
+    pub(crate) fn new(provider: String) -> Self {
+        Self {
+            provider,
+            response_id: None,
+            output_items: HashMap::new(),
+            checkpoints: HashMap::new(),
+            result: None,
+        }
+    }
+
+    fn resolve_item(&mut self, event: &Map<String, Value>, item: &Map<String, Value>) -> String {
+        let output_index = event.get("output_index").and_then(Value::as_u64);
+        if let Some(index) = output_index
+            && let Some(id) = self.output_items.get(&index)
+        {
+            return id.clone();
+        }
+        let item_type = item.get("type").and_then(Value::as_str).unwrap_or_default();
+        let prefix = match item_type {
+            "message" => "msg",
+            "reasoning" => "rs",
+            "function_call" => "fc",
+            "custom_tool_call" => "ctc",
+            "compaction" => "cmp",
+            _ => "item",
+        };
+        let id = item
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("{prefix}_{}", uuid::Uuid::new_v4().simple()));
+        if let Some(index) = output_index {
+            self.output_items.insert(index, id.clone());
+        }
+        id
+    }
+
+    fn on_output_item(
+        &mut self,
+        kind: &str,
+        event: &Map<String, Value>,
+        item: &Map<String, Value>,
+    ) -> Result<(), ProviderError> {
+        let output_index = event.get("output_index").and_then(Value::as_u64);
+        let resolved = self.resolve_item(event, item);
+        if kind == "response.output_item.added" {
+            return Ok(());
+        }
+        if item.get("type").and_then(Value::as_str) != Some("compaction") {
+            return Ok(());
+        }
+        if let Some(index) = output_index
+            && self
+                .output_items
+                .iter()
+                .any(|(other, id)| *other != index && *id == resolved)
+        {
+            return Err(compaction_invalid(
+                "Compaction checkpoint appeared in multiple output slots",
+            ));
+        }
+        let encrypted = item
+            .get("encrypted_content")
+            .and_then(Value::as_str)
+            .filter(|encrypted| !encrypted.is_empty())
+            .ok_or_else(|| {
+                compaction_invalid("Compaction output is missing its encrypted content")
+            })?;
+        if let Some(previous) = self.checkpoints.get(&resolved) {
+            if previous.encrypted.as_deref() != Some(encrypted) {
+                return Err(compaction_invalid(
+                    "Compaction output changed after completion",
+                ));
+            }
+            return Ok(());
+        }
+        self.checkpoints.insert(
+            resolved.clone(),
+            ChatCompaction::encrypted(self.provider.clone(), Some(resolved), encrypted),
+        );
+        Ok(())
+    }
+
+    fn on_completed(&mut self, event: &Map<String, Value>) -> Result<(), ProviderError> {
+        let response = event
+            .get("response")
+            .and_then(Value::as_object)
+            .ok_or_else(|| compaction_invalid("Compaction response is missing its response ID"))?;
+        let response_id = response
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.trim().is_empty())
+            .ok_or_else(|| compaction_invalid("Compaction response is missing its response ID"))?
+            .to_string();
+        self.response_id = Some(response_id.clone());
+        if let Some(status) = response.get("status")
+            && !status.is_null()
+            && status.as_str() != Some("completed")
+        {
+            return Err(compaction_invalid(
+                "Compaction response did not complete successfully",
+            ));
+        }
+        match response.get("output") {
+            None | Some(Value::Null) => {}
+            Some(Value::Array(items)) => {
+                for (index, item_value) in items.iter().enumerate() {
+                    let item = item_value
+                        .as_object()
+                        .ok_or_else(|| compaction_invalid("Invalid compaction response"))?;
+                    let mut event = Map::new();
+                    event.insert(
+                        "type".to_string(),
+                        Value::String("response.output_item.done".to_string()),
+                    );
+                    event.insert("output_index".to_string(), json!(index));
+                    event.insert("item".to_string(), item_value.clone());
+                    self.on_output_item("response.output_item.done", &event, item)?;
+                }
+            }
+            Some(_) => return Err(compaction_invalid("Invalid compaction response")),
+        }
+        if self.checkpoints.len() != 1 {
+            return Err(compaction_invalid(
+                "Compaction response must contain exactly one checkpoint",
+            ));
+        }
+        let checkpoint = self.checkpoints.values().next().cloned().ok_or_else(|| {
+            compaction_invalid("Compaction response must contain exactly one checkpoint")
+        })?;
+        let usage = match response.get("usage") {
+            None | Some(Value::Null) => None,
+            Some(value) if value.is_object() => Some(parse_usage(value)),
+            Some(_) => return Err(compaction_invalid("Invalid compaction response")),
+        };
+        self.result = Some(CompactionCheckpointResponse {
+            checkpoint,
+            response_id,
+            usage,
+        });
+        Ok(())
+    }
+
+    /// Parses one SSE JSON frame; returns true at the terminal event.
+    pub(crate) fn parse_event(&mut self, data: &str) -> Result<bool, ProviderError> {
+        let trimmed = data.trim();
+        if trimmed == "[DONE]" {
+            return Ok(false);
+        }
+        let value: Value = serde_json::from_str(trimmed)
+            .map_err(|_| compaction_invalid("Invalid compaction stream event"))?;
+        if value.is_null() {
+            return Ok(false);
+        }
+        let mut event = value
+            .as_object()
+            .cloned()
+            .ok_or_else(|| compaction_invalid("Invalid compaction stream event"))?;
+        if !event.contains_key("type") {
+            if event.get("error").is_some_and(|value| !value.is_null()) {
+                event.insert("type".to_string(), Value::String("error".to_string()));
+            } else {
+                return Ok(false);
+            }
+        }
+        let kind = event
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if kind.is_empty() {
+            return Ok(false);
+        }
+        if let Some(response) = event.get("response").and_then(Value::as_object)
+            && let Some(id) = response.get("id").and_then(Value::as_str)
+            && let Some(existing) = &self.response_id
+            && existing != id
+        {
+            return Err(compaction_invalid(
+                "Compaction response ID changed during execution",
+            ));
+        }
+        match kind {
+            "response.created" => {
+                if let Some(id) = event
+                    .get("response")
+                    .and_then(Value::as_object)
+                    .and_then(|response| response.get("id"))
+                    .and_then(Value::as_str)
+                {
+                    self.response_id = Some(id.to_string());
+                }
+                Ok(false)
+            }
+            "error" | "response.failed" => Err(provider_failure(
+                &value,
+                &event,
+                "Compaction request failed",
+            )),
+            "response.incomplete" => Err(compaction_invalid("Compaction response was incomplete")),
+            "response.output_item.added" | "response.output_item.done" => {
+                if let Some(item) = event.get("item").and_then(Value::as_object) {
+                    self.on_output_item(kind, &event, item)?;
+                }
+                Ok(false)
+            }
+            "response.completed" => {
+                self.on_completed(&event)?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    pub(crate) fn finish(&self) -> Result<CompactionCheckpointResponse, ProviderError> {
+        self.result
+            .clone()
+            .ok_or_else(|| compaction_invalid("Compaction response ended without a checkpoint"))
+    }
+}
+
 fn stream_error(message: impl Into<String>) -> ProviderError {
     ProviderError::Stream {
         message: message.into(),
@@ -1189,10 +1761,12 @@ struct ToolState {
 #[derive(Default)]
 pub(crate) struct ResponsesStreamParser {
     xai: bool,
+    provider: String,
+    completed_compactions: HashSet<String>,
+    started: bool,
     output_items: HashMap<u64, String>,
     tools: HashMap<String, ToolState>,
     next_tool_index: usize,
-    next_fallback_id: usize,
     message_id: Option<String>,
     message_text_ids: HashSet<String>,
     reasoning_ids: HashSet<String>,
@@ -1205,13 +1779,13 @@ impl ResponsesStreamParser {
     pub(crate) fn for_config(config: &ProviderConfig) -> Self {
         Self {
             xai: is_xai_responses(config),
+            provider: config.mode.clone(),
             ..Self::default()
         }
     }
 
     fn mint_id(&mut self, prefix: &str) -> String {
-        self.next_fallback_id += 1;
-        format!("{prefix}_{}", self.next_fallback_id)
+        format!("{prefix}_{}", uuid::Uuid::new_v4().simple())
     }
 
     fn event_item_id(&self, event: &Map<String, Value>) -> Option<String> {
@@ -1228,8 +1802,23 @@ impl ResponsesStreamParser {
         let output_index = event.get("output_index").and_then(Value::as_u64);
         output_index
             .and_then(|index| self.output_items.get(&index).cloned())
-            .or_else(|| item.get("id").and_then(Value::as_str).map(str::to_string))
-            .unwrap_or_else(|| self.mint_id("item"))
+            .or_else(|| {
+                item.get("id")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| {
+                let prefix = match item.get("type").and_then(Value::as_str) {
+                    Some("message") => "msg",
+                    Some("reasoning") => "rs",
+                    Some("function_call") => "fc",
+                    Some("custom_tool_call") => "ctc",
+                    Some("compaction") => "cmp",
+                    _ => "item",
+                };
+                self.mint_id(prefix)
+            })
     }
 
     pub(crate) fn parse_event(&mut self, data: &str) -> Result<Vec<ProviderEvent>, ProviderError> {
@@ -1318,6 +1907,7 @@ impl ResponsesStreamParser {
                 return Vec::new();
             }
             self.message_text_ids.insert(id.to_string());
+            self.started = true;
             return vec![ProviderEvent::Text(delta.to_string())];
         }
         if self.message_text_ids.contains(id) {
@@ -1330,6 +1920,7 @@ impl ResponsesStreamParser {
             return Vec::new();
         }
         self.message_text_ids.insert(id.to_string());
+        self.started = true;
         vec![ProviderEvent::Text(text.to_string())]
     }
 
@@ -1345,12 +1936,14 @@ impl ResponsesStreamParser {
                 return Vec::new();
             }
             self.message_text_ids.insert(id.to_string());
+            self.started = true;
             return vec![ProviderEvent::Text(text.to_string())];
         }
         if self.message_text_ids.contains(id) || text.is_empty() {
             return Vec::new();
         }
         self.message_text_ids.insert(id.to_string());
+        self.started = true;
         vec![ProviderEvent::Text(text.to_string())]
     }
 
@@ -1377,6 +1970,7 @@ impl ResponsesStreamParser {
         if done {
             if !text.is_empty() && !self.reasoning_streamed.contains(&id) {
                 self.reasoning_streamed.insert(id);
+                self.started = true;
                 return Ok(vec![ProviderEvent::Reasoning(text.to_string())]);
             }
             return Ok(Vec::new());
@@ -1385,6 +1979,7 @@ impl ResponsesStreamParser {
             return Ok(Vec::new());
         }
         self.reasoning_streamed.insert(id);
+        self.started = true;
         Ok(vec![ProviderEvent::Reasoning(text.to_string())])
     }
 
@@ -1411,21 +2006,21 @@ impl ResponsesStreamParser {
         if let Some(index) = output_index {
             self.output_items.insert(index, resolved.clone());
         }
-        match item_type {
+        let events = match item_type {
             "message" => {
                 self.message_id = Some(resolved);
-                Ok(Vec::new())
+                Vec::new()
             }
             "reasoning" => {
                 if !self.reasoning_ids.insert(resolved.clone()) {
                     return Ok(Vec::new());
                 }
-                Ok(vec![ProviderEvent::ReasoningStart {
+                vec![ProviderEvent::ReasoningStart {
                     native: Some(Self::reasoning_native(
                         &resolved,
                         item.get("encrypted_content"),
                     )),
-                }])
+                }]
             }
             "function_call" | "custom_tool_call" => {
                 let Some(call_id) = item
@@ -1483,10 +2078,14 @@ impl ResponsesStreamParser {
                     });
                 }
                 self.tools.insert(resolved, state);
-                Ok(events)
+                events
             }
-            _ => Ok(Vec::new()),
+            _ => Vec::new(),
+        };
+        if !events.is_empty() {
+            self.started = true;
         }
+        Ok(events)
     }
 
     fn on_output_item_done(
@@ -1510,9 +2109,14 @@ impl ResponsesStreamParser {
     ) -> Result<Vec<ProviderEvent>, ProviderError> {
         let item_type = item.get("type").and_then(Value::as_str).unwrap_or_default();
         if responses_hosted_tool_name(item_type, self.xai).is_some() {
-            return self.finish_hosted_item(item);
+            let events = self.finish_hosted_item(item)?;
+            if !events.is_empty() {
+                self.started = true;
+            }
+            return Ok(events);
         }
-        match item_type {
+        let result = match item_type {
+            "compaction" => self.finish_compaction(resolved, item),
             "message" => {
                 let mut text = String::new();
                 let mut refused = false;
@@ -1575,7 +2179,35 @@ impl ResponsesStreamParser {
                 Ok(events)
             }
             _ => Ok(Vec::new()),
+        };
+        if result.as_ref().is_ok_and(|events| !events.is_empty()) {
+            self.started = true;
         }
+        result
+    }
+
+    fn finish_compaction(
+        &mut self,
+        resolved: &str,
+        item: &Map<String, Value>,
+    ) -> Result<Vec<ProviderEvent>, ProviderError> {
+        let encrypted = item
+            .get("encrypted_content")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                compaction_invalid("Compaction output is missing its encrypted content")
+            })?;
+        if self.completed_compactions.contains(resolved) {
+            return Ok(Vec::new());
+        }
+        self.completed_compactions.insert(resolved.to_string());
+        self.started = true;
+        Ok(vec![ProviderEvent::Compaction {
+            provider: self.provider.clone(),
+            id: Some(resolved.to_string()),
+            text: None,
+            encrypted: Some(encrypted.to_string()),
+        }])
     }
 
     fn finish_hosted_item(
@@ -1765,6 +2397,7 @@ impl ResponsesStreamParser {
                     return Vec::new();
                 }
                 let index = tool.index;
+                self.started = true;
                 return vec![ProviderEvent::ToolCall {
                     index,
                     id: None,
@@ -1784,6 +2417,7 @@ impl ResponsesStreamParser {
         }
         tool.raw.push_str(delta);
         let index = tool.index;
+        self.started = true;
         vec![ProviderEvent::ToolCall {
             index,
             id: None,
@@ -1809,6 +2443,7 @@ impl ResponsesStreamParser {
         tool.raw.push_str(delta);
         let first = !tool.custom_emitted;
         tool.custom_emitted = true;
+        self.started = true;
         vec![ProviderEvent::CustomTool {
             index: tool.index,
             id: first.then(|| tool.call_id.clone()),
@@ -1833,6 +2468,28 @@ impl ResponsesStreamParser {
                     continue;
                 };
                 let item_type = item.get("type").and_then(Value::as_str).unwrap_or_default();
+                if item_type == "compaction" {
+                    let resolved = self
+                        .output_items
+                        .get(&(index as u64))
+                        .cloned()
+                        .or_else(|| {
+                            item.get("id")
+                                .and_then(Value::as_str)
+                                .filter(|id| !id.is_empty())
+                                .map(str::to_string)
+                        })
+                        .unwrap_or_else(|| format!("cmp_{}", uuid::Uuid::new_v4().simple()));
+                    if !self.completed_compactions.contains(&resolved) {
+                        if self.started {
+                            return Err(compaction_invalid(
+                                "Cannot recover a compaction checkpoint after output has been emitted",
+                            ));
+                        }
+                        events.extend(self.finish_item(&resolved, item)?);
+                    }
+                    continue;
+                }
                 if item_type != "function_call" && item_type != "custom_tool_call" {
                     continue;
                 }
@@ -3799,5 +4456,428 @@ mod tests {
         );
         let body = hosted_body(&openai, &[malformed], true);
         assert_eq!(body["input"][0]["content"][0]["type"], json!("input_text"));
+    }
+
+    #[test]
+    fn lowers_compaction_replay_and_rejects_wrong_provider_or_missing_encrypted() {
+        let config = test_config("openai", "gpt-5");
+        let customs = HashMap::new();
+        let message = ChatMessage::assistant("").with_compaction(Some(ChatCompaction::encrypted(
+            "openai",
+            Some("cmp_1".to_string()),
+            "opaque",
+        )));
+        let body = build_body(&RequestBody {
+            config: &config,
+            messages: &[ChatMessage::user("hi"), message],
+            tools: &[],
+            customs: &customs,
+            temperature: 0.0,
+            effort: None,
+            verbosity: None,
+            max_output_tokens: None,
+            cache: crate::cache::CacheSetting::None,
+            affinity: None,
+            native: None,
+        })
+        .unwrap();
+        assert_eq!(
+            body["input"][1],
+            json!({"type": "compaction", "id": "cmp_1", "encrypted_content": "opaque"})
+        );
+
+        let wrong = ChatMessage::assistant("").with_compaction(Some(ChatCompaction::encrypted(
+            "anthropic",
+            None,
+            "opaque",
+        )));
+        let error = build_body(&RequestBody {
+            config: &config,
+            messages: &[wrong],
+            tools: &[],
+            customs: &customs,
+            temperature: 0.0,
+            effort: None,
+            verbosity: None,
+            max_output_tokens: None,
+            cache: crate::cache::CacheSetting::None,
+            affinity: None,
+            native: None,
+        })
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Compaction state must be replayed to its originating provider and API")
+        );
+
+        let summary = ChatMessage::assistant("").with_compaction(Some(ChatCompaction::summary(
+            "openai",
+            Some("note".to_string()),
+        )));
+        let error = build_body(&RequestBody {
+            config: &config,
+            messages: &[summary],
+            tools: &[],
+            customs: &customs,
+            temperature: 0.0,
+            effort: None,
+            verbosity: None,
+            max_output_tokens: None,
+            cache: crate::cache::CacheSetting::None,
+            affinity: None,
+            native: None,
+        })
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Compaction state must be replayed to its originating provider and API")
+        );
+    }
+
+    #[test]
+    fn compaction_body_transforms_match_upstream_contracts() {
+        let body = json!({
+            "model": "gpt-5",
+            "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}],
+            "store": false,
+            "stream": true,
+            "temperature": 0,
+            "max_output_tokens": 100,
+            "context_management": [{"type": "compaction", "compact_threshold": 1000}],
+            "tool_choice": "required",
+            "text": {"verbosity": "low"},
+            "reasoning": {"effort": "high"},
+            "tools": [{"type": "function", "name": "read"}],
+            "prompt_cache_key": "chat-1",
+        });
+        let endpoint = compact_endpoint_body(body.clone()).unwrap();
+        let endpoint_object = endpoint.as_object().unwrap();
+        for key in [
+            "stream",
+            "store",
+            "temperature",
+            "max_output_tokens",
+            "context_management",
+            "tool_choice",
+        ] {
+            assert!(
+                !endpoint_object.contains_key(key),
+                "{key} leaked into /compact"
+            );
+        }
+        assert_eq!(endpoint["reasoning"], json!({"effort": "high"}));
+        assert_eq!(endpoint["prompt_cache_key"], json!("chat-1"));
+        assert_eq!(endpoint["tools"][0]["name"], json!("read"));
+
+        let trigger = compact_trigger_body(body.clone()).unwrap();
+        assert_eq!(
+            trigger["input"].as_array().unwrap().last().unwrap(),
+            &json!({"type": "compaction_trigger"})
+        );
+        for key in [
+            "store",
+            "stream",
+            "temperature",
+            "max_output_tokens",
+            "context_management",
+            "tool_choice",
+            "text",
+            "reasoning",
+            "tools",
+            "prompt_cache_key",
+        ] {
+            assert_eq!(trigger.get(key), body.get(key), "trigger changed {key}");
+        }
+    }
+
+    #[test]
+    fn parses_compaction_endpoint_replacement_window() {
+        let config = test_config("openai", "gpt-5");
+        let value = json!({
+            "object": "response.compaction",
+            "output": [
+                {"type": "message", "role": "developer", "content": "system"},
+                {
+                    "type": "message",
+                    "id": "msg_u",
+                    "role": "user",
+                    "status": "completed",
+                    "content": [
+                        {"type": "input_text", "text": "kept"},
+                        {"type": "input_image", "image_url": "data:image/png;base64,AQID", "detail": "high"},
+                    ],
+                },
+                {
+                    "type": "reasoning",
+                    "id": "rs_1",
+                    "summary": [{"type": "summary_text", "text": "thought"}],
+                    "encrypted_content": "enc",
+                },
+                {"type": "compaction", "id": "cmp_1", "encrypted_content": "opaque"},
+                {
+                    "type": "message",
+                    "id": "msg_a",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "answer"}],
+                },
+            ],
+            "usage": {"input_tokens": 10, "output_tokens": 2, "total_tokens": 12},
+        });
+        let parsed = parse_compaction_response(&value, &config).unwrap();
+        assert_eq!(parsed.messages.len(), 4);
+        assert_eq!(parsed.messages[0].role, "user");
+        assert_eq!(parsed.messages[0].content.as_deref(), Some("kept"));
+        assert_eq!(parsed.messages[0].images.len(), 1);
+        assert_eq!(
+            parsed.messages[0].images[0].url,
+            "data:image/png;base64,AQID"
+        );
+        assert_eq!(
+            parsed.messages[0].images[0]
+                .native
+                .as_ref()
+                .and_then(|native| native.native.as_ref())
+                .and_then(|native| native.get("detail")),
+            Some(&json!("high"))
+        );
+        assert_eq!(parsed.messages[1].reasoning.len(), 1);
+        assert_eq!(parsed.messages[1].reasoning[0].text, "thought");
+        assert_eq!(
+            parsed.messages[1].reasoning[0].native,
+            Some(json!({"itemId": "rs_1", "reasoningEncryptedContent": "enc"}))
+        );
+        let compaction = parsed.messages[2].compaction.as_ref().unwrap();
+        assert_eq!(compaction.provider, "openai");
+        assert_eq!(compaction.id.as_deref(), Some("cmp_1"));
+        assert_eq!(compaction.encrypted.as_deref(), Some("opaque"));
+        assert_eq!(parsed.messages[3].content.as_deref(), Some("answer"));
+        assert_eq!(parsed.usage.unwrap().total_tokens, 12);
+
+        let missing = json!({
+            "object": "response.compaction",
+            "output": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "x"}]}],
+        });
+        let error = parse_compaction_response(&missing, &config).unwrap_err();
+        assert!(error.to_string().contains("did not contain a checkpoint"));
+        let wrong = json!({"object": "response", "output": []});
+        let error = parse_compaction_response(&wrong, &config).unwrap_err();
+        assert!(error.to_string().contains("Invalid compaction response"));
+    }
+
+    #[test]
+    fn checkpoint_parser_accumulates_and_validates_compaction_sse() {
+        let mut parser = ResponsesCheckpointParser::new("openai".to_string());
+        assert!(
+            !parser
+                .parse_event(r#"{"type":"response.created","response":{"id":"resp_1"}}"#)
+                .unwrap()
+        );
+        let checkpoint =
+            json!({"type": "compaction", "id": "cmp_1", "encrypted_content": "opaque"});
+        assert!(!parser
+            .parse_event(&json!({"type":"response.output_item.added","output_index":0,"item":checkpoint}).to_string())
+            .unwrap());
+        assert!(
+            !parser
+                .parse_event(
+                    &json!({"type":"response.output_item.done","output_index":0,"item":checkpoint})
+                        .to_string()
+                )
+                .unwrap()
+        );
+        let terminal = json!({
+            "type": "response.completed",
+            "response": {
+                "id": "resp_1",
+                "status": "completed",
+                "output": [checkpoint],
+                "usage": {"input_tokens": 5, "output_tokens": 1},
+            },
+        });
+        assert!(parser.parse_event(&terminal.to_string()).unwrap());
+        let response = parser.finish().unwrap();
+        assert_eq!(response.response_id, "resp_1");
+        assert_eq!(response.checkpoint.id.as_deref(), Some("cmp_1"));
+        assert_eq!(response.checkpoint.encrypted.as_deref(), Some("opaque"));
+        assert_eq!(response.usage.unwrap().input_tokens, 5);
+
+        let mut missing = ResponsesCheckpointParser::new("openai".to_string());
+        let error = missing
+            .parse_event(
+                &json!({"type":"response.output_item.done","output_index":0,"item":{"type":"compaction","id":"cmp_bad"}})
+                    .to_string(),
+            )
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("missing its encrypted content"),
+            "{error}"
+        );
+
+        let mut changed = ResponsesCheckpointParser::new("openai".to_string());
+        changed
+            .parse_event(
+                &json!({"type":"response.output_item.done","output_index":0,"item":{"type":"compaction","id":"cmp_1","encrypted_content":"a"}})
+                    .to_string(),
+            )
+            .unwrap();
+        let error = changed
+            .parse_event(
+                &json!({"type":"response.output_item.done","output_index":0,"item":{"type":"compaction","id":"cmp_1","encrypted_content":"b"}})
+                    .to_string(),
+            )
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("changed after completion"),
+            "{error}"
+        );
+
+        let mut incomplete = ResponsesCheckpointParser::new("openai".to_string());
+        let error = incomplete
+            .parse_event(r#"{"type":"response.incomplete","response":{"id":"resp_1"}}"#)
+            .unwrap_err();
+        assert!(error.to_string().contains("incomplete"), "{error}");
+
+        let mut two = ResponsesCheckpointParser::new("openai".to_string());
+        let error = two
+            .parse_event(
+                &json!({
+                    "type":"response.completed",
+                    "response":{"id":"resp_1","output":[
+                        {"type":"compaction","id":"a_1","encrypted_content":"a"},
+                        {"type":"compaction","id":"b_1","encrypted_content":"b"},
+                    ]},
+                })
+                .to_string(),
+            )
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("exactly one checkpoint"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn responses_parser_emits_and_recovers_compaction_checkpoints() {
+        let config = test_config("openai", "gpt-5");
+        let mut parser = ResponsesStreamParser::for_config(&config);
+        let checkpoint =
+            json!({"type": "compaction", "id": "cmp_1", "encrypted_content": "opaque"});
+        let events = parser
+            .parse_event(
+                &json!({"type":"response.output_item.done","output_index":0,"item":checkpoint})
+                    .to_string(),
+            )
+            .unwrap();
+        assert!(matches!(
+            &events[0],
+            ProviderEvent::Compaction { provider, id: Some(id), text: None, encrypted: Some(encrypted) }
+                if provider == "openai" && id == "cmp_1" && encrypted == "opaque"
+        ));
+        assert!(
+            parser
+                .parse_event(
+                    &json!({"type":"response.output_item.done","output_index":0,"item":checkpoint})
+                        .to_string()
+                )
+                .unwrap()
+                .is_empty()
+        );
+
+        let error = parser
+            .parse_event(
+                r#"{"type":"response.output_item.done","output_index":1,"item":{"type":"compaction","id":"cmp_bad"}}"#,
+            )
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("missing its encrypted content"),
+            "{error}"
+        );
+
+        let mut recovered = ResponsesStreamParser::for_config(&config);
+        let events = recovered
+            .parse_event(
+                &json!({
+                    "type":"response.completed",
+                    "response":{"output":[{"type":"compaction","encrypted_content":"opaque"}]},
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let id = events.iter().find_map(|event| match event {
+            ProviderEvent::Compaction {
+                provider,
+                id: Some(id),
+                encrypted: Some(encrypted),
+                ..
+            } if provider == "openai" && encrypted == "opaque" => Some(id.clone()),
+            _ => None,
+        });
+        assert!(
+            id.as_ref()
+                .is_some_and(|id| id.starts_with("cmp_") && id.len() == 36),
+            "{id:?}"
+        );
+
+        let mut unsafe_order = ResponsesStreamParser::for_config(&config);
+        unsafe_order
+            .parse_event(
+                r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"msg_1","role":"assistant","content":[{"type":"output_text","text":"pre"}]}}"#,
+            )
+            .unwrap();
+        let error = unsafe_order
+            .parse_event(
+                r#"{"type":"response.completed","response":{"output":[{"type":"compaction","id":"cmp_2","encrypted_content":"opaque"}]}}"#,
+            )
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Cannot recover a compaction checkpoint"),
+            "{error}"
+        );
+
+        let mut safe_order = ResponsesStreamParser::for_config(&config);
+        safe_order
+            .parse_event(
+                r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"compaction","id":"cmp_1"}}"#,
+            )
+            .unwrap();
+        safe_order
+            .parse_event(
+                r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"compaction","id":"cmp_1","encrypted_content":"opaque"}}"#,
+            )
+            .unwrap();
+        safe_order
+            .parse_event(
+                r#"{"type":"response.output_item.added","output_index":1,"item":{"type":"message","id":"msg_1","role":"assistant","content":[]}}"#,
+            )
+            .unwrap();
+        let delta = safe_order
+            .parse_event(
+                r#"{"type":"response.output_text.delta","output_index":1,"item_id":"msg_1","content_index":0,"delta":"after"}"#,
+            )
+            .unwrap();
+        assert!(
+            delta
+                .iter()
+                .any(|event| matches!(event, ProviderEvent::Text(text) if text == "after"))
+        );
+        let events = safe_order
+            .parse_event(
+                r#"{"type":"response.completed","response":{"output":[{"type":"compaction","id":"cmp_1","encrypted_content":"opaque"},{"type":"message","id":"msg_1","role":"assistant","content":[{"type":"output_text","text":"after"}]}]}}"#,
+            )
+            .unwrap();
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, ProviderEvent::Text(_)))
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, ProviderEvent::Done { .. }))
+        );
     }
 }

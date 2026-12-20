@@ -674,6 +674,7 @@ fn project_messages(entries: &[Entry]) -> Vec<EpochItem> {
                 );
                 mi += 1;
             }
+            EntryKind::CompactionPart(_) => {}
             EntryKind::Compaction(compaction) => {
                 if compaction.status != "completed" {
                     continue;

@@ -247,16 +247,22 @@ A provider entry's `kind` selects its wire protocol: `openai-compatible`
 `anthropic-compatible`, `anthropic-messages`, or `messages` speak plain
 HTTP+SSE Anthropic Messages; `openai-responses` (or `responses`) speaks the
 OpenAI Responses API at `/responses`. Anthropic lowering follows upstream request
-shapes (system blocks, tool_use/tool_result lowering, media blocks, and
-Claude 5+ effort `output_config`; default `max_tokens` 32000), and
-its stream parser maps text/thinking/tool deltas, merged usage, error frames,
-and stop reasons into Stark's canonical provider events. Responses lowering
-uses developer messages for system text, assistant/function_call/custom_tool_call
-items and function_call_output/custom_tool_call_output results, `strict:false`
-function tools, shared freeform/custom tool parsing, effort/verbosity options,
-and maps `response.*` item and tool-argument deltas, merged usage, errors and
-completed/incomplete stop reasons into the same canonical events. `gemini`
-(or `google`) speaks Google's `:streamGenerateContent?alt=sse` API with
+shapes (system blocks, tool_use/tool_result lowering, media blocks, adaptive
+thinking and block-binding defaults for Claude 4.6+ effort models, and
+`output_config` effort; default `max_tokens` 32000), and its stream parser maps
+text/thinking/tool deltas, merged usage, signatures/redacted thinking, error
+frames, and stop reasons into Stark's canonical provider events. Responses
+lowering uses developer messages for system text,
+assistant/function_call/custom_tool_call items and
+function_call_output/custom_tool_call_output results, `strict:false` function
+tools, shared freeform/custom tool parsing, stateless (`store:false`)
+`reasoning.encrypted_content` replay, effort/verbosity options, and maps
+`response.*` item and tool-argument deltas, merged usage, errors and
+completed/incomplete stop reasons into the same canonical events. Reasoning
+parts persist their flat provider-native replay state in rollouts and history
+and are replayed only for the producing provider/model/route (upstream
+`canReplay`); OpenAI Chat replays readable reasoning as `reasoning_content`.
+`gemini` (or `google`) speaks Google's `:streamGenerateContent?alt=sse` API with
 `x-goog-api-key`, `systemInstruction`, inline media, function declarations and
 responses, Gemini effort `thinkingConfig`, and cumulative `usageMetadata`;
 its stream parser maps thought/text/function-call parts and finish reasons into

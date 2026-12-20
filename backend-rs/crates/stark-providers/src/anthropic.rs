@@ -1,10 +1,11 @@
 //! Anthropic Messages protocol: request lowering and SSE stream parser.
 //!
 //! Ports upstream `vendor/opencode/packages/ai/src/protocols/anthropic-messages.ts`
-//! for the Stark message/tool surface. Cache-breakpoint allocation, native
-//! thinking options, hosted server tools, compaction blocks and mid-conversation
-//! tool updates are not yet represented in Stark's `ChatMessage`/`ProviderEvent`
-//! contract; everything else follows upstream lowering and stream state.
+//! for the Stark message/tool surface, including adaptive thinking for
+//! Claude 4.6+ effort models, thinking block binding defaults and signed /
+//! redacted reasoning replay. Cache-breakpoint allocation, explicit thinking
+//! budgets, hosted server tools, compaction blocks and mid-conversation tool
+//! updates are not yet represented by Stark's `ChatMessage` contract.
 
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
@@ -14,8 +15,8 @@ use regex::Regex;
 use serde_json::{Map, Value, json};
 
 use crate::{
-    ChatMessage, ImagePart, ProviderConfig, ProviderError, ProviderEvent, ProviderSession, Usage,
-    js_json, usage_cache_ttl, wrap_system_update,
+    ChatMessage, ImagePart, ProviderConfig, ProviderError, ProviderEvent, ProviderProtocol,
+    ProviderSession, Usage, js_json, usage_cache_ttl, wrap_system_update,
 };
 
 pub(crate) const DEFAULT_MAX_TOKENS: u64 = 32_000;
@@ -219,6 +220,97 @@ fn supports_effort_updates(model_id: &str) -> bool {
     version.major > 5 || (version.major == 5 && version.minor >= 1)
 }
 
+/// Upstream `claudeInfo(...).manual`: Claude 3.7 and Claude 4 before 4.6 use
+/// budgeted thinking rather than adaptive thinking.
+fn manual_thinking(version: &ClaudeVersion) -> bool {
+    (version.major == 3 && version.minor == 7) || (version.major == 4 && version.minor < 6)
+}
+
+fn supports_adaptive_thinking(model_id: &str) -> bool {
+    claude_version(model_id).is_some_and(|version| !manual_thinking(&version))
+}
+
+/// Upstream `supportsThinkingBlockBinding`: Claude 5.1 and later add the
+/// `block_binding` control (and beta header) by default.
+fn supports_thinking_block_binding(model_id: &str) -> bool {
+    claude_version(model_id)
+        .is_some_and(|version| version.major > 5 || (version.major == 5 && version.minor >= 1))
+}
+
+/// Upstream `requireThinkingSignature` when the model carries no explicit
+/// compatibility override: routes known to accept unsigned thinking blocks
+/// (or an empty signature the route itself streamed) replay them with `""`.
+fn allow_empty_thinking_signature(config: &ProviderConfig, signature: Option<&str>) -> bool {
+    if signature == Some("") {
+        return true;
+    }
+    let provider = config.mode.to_lowercase();
+    let model = config.model.to_lowercase();
+    let base_url = config.base_url.to_lowercase();
+    if matches!(
+        provider.as_str(),
+        "kimi-for-coding" | "moonshotai" | "moonshotai-cn"
+    ) || model.starts_with("kimi-")
+        || base_url.contains("api.kimi.com/coding")
+        || base_url.contains("api.moonshot.ai/anthropic")
+        || base_url.contains("api.moonshot.cn/anthropic")
+    {
+        return true;
+    }
+    if provider.contains("xiaomi") || model.contains("mimo") || base_url.contains("xiaomimimo.com")
+    {
+        return true;
+    }
+    if model.starts_with("qwen") || model.starts_with("minimax-") {
+        return true;
+    }
+    false
+}
+
+fn lower_reasoning_block(part: &crate::ReasoningPart, config: &ProviderConfig) -> Option<Value> {
+    let metadata_key = crate::metadata_key(ProviderProtocol::AnthropicMessages, config);
+    let native = part
+        .can_replay(config, &metadata_key)
+        .then_some(part.native.as_ref())
+        .flatten();
+    let signature = native
+        .and_then(|native| native.get("signature"))
+        .and_then(Value::as_str);
+    let redacted = native
+        .and_then(|native| native.get("redactedData"))
+        .and_then(Value::as_str);
+    if signature.is_none()
+        && let Some(data) = redacted
+    {
+        return Some(json!({"type": "redacted_thinking", "data": data}));
+    }
+    match signature {
+        Some(signature) if !signature.trim().is_empty() => Some(json!({
+            "type": "thinking",
+            "thinking": part.text,
+            "signature": signature,
+        })),
+        signature if part.text.trim().is_empty() => {
+            let _ = signature;
+            None
+        }
+        signature => {
+            let empty = signature == Some("");
+            // Upstream checks the original string (`signature === ""`) before
+            // route inference; an empty streamed signature always round-trips.
+            if empty || allow_empty_thinking_signature(config, None) {
+                Some(json!({
+                    "type": "thinking",
+                    "thinking": part.text,
+                    "signature": "",
+                }))
+            } else {
+                None
+            }
+        }
+    }
+}
+
 fn invalid_request(message: impl Into<String>) -> ProviderError {
     ProviderError::HttpStatus {
         status: 400,
@@ -294,6 +386,11 @@ pub(crate) fn build_body(input: &RequestBody<'_>) -> Result<Value, ProviderError
             }
             "assistant" => {
                 let mut blocks = Vec::new();
+                for part in &message.reasoning {
+                    if let Some(block) = lower_reasoning_block(part, input.config) {
+                        blocks.push(block);
+                    }
+                }
                 if let Some(text) = message.content.as_deref()
                     && !text.trim().is_empty()
                 {
@@ -382,10 +479,18 @@ pub(crate) fn build_body(input: &RequestBody<'_>) -> Result<Value, ProviderError
         .map(str::trim)
         .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("inherit"));
     let mut output_config = None;
-    if let Some(effort) = effort
-        && supports_effort_updates(model)
-    {
-        output_config = Some(json!({"effort": effort}));
+    let mut thinking = None;
+    if let Some(effort) = effort {
+        if supports_adaptive_thinking(model) {
+            output_config = Some(json!({"effort": effort}));
+            let mut value = json!({"type": "adaptive", "display": "summarized"});
+            if supports_thinking_block_binding(model) {
+                value["block_binding"] = json!({"prefix_mismatch_behavior": "drop_block"});
+            }
+            thinking = Some(value);
+        } else if supports_effort_updates(model) {
+            output_config = Some(json!({"effort": effort}));
+        }
     }
 
     let mut body = Map::new();
@@ -400,6 +505,9 @@ pub(crate) fn build_body(input: &RequestBody<'_>) -> Result<Value, ProviderError
     body.insert("stream".to_string(), json!(true));
     body.insert("max_tokens".to_string(), json!(input.max_tokens));
     body.insert("temperature".to_string(), json!(input.temperature));
+    if let Some(thinking) = thinking {
+        body.insert("thinking".to_string(), thinking);
+    }
     if let Some(output_config) = output_config {
         body.insert("output_config".to_string(), output_config);
     }
@@ -824,7 +932,10 @@ impl UsageBreakdown {
 
 enum BlockState {
     Text,
-    Thinking,
+    Thinking {
+        signature: Option<String>,
+        signature_streamed: bool,
+    },
     Tool {
         id: String,
         name: String,
@@ -1051,15 +1162,44 @@ impl AnthropicStreamParser {
         }
         if block_type == "thinking" {
             let index = Self::event_index(event).unwrap_or(0);
-            self.blocks.insert(index, BlockState::Thinking);
+            let signature = block
+                .get("signature")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            self.blocks.insert(
+                index,
+                BlockState::Thinking {
+                    signature: signature.clone(),
+                    signature_streamed: false,
+                },
+            );
+            let mut events = vec![ProviderEvent::ReasoningStart {
+                native: signature.map(|signature| json!({"signature": signature})),
+            }];
             let thinking = block
                 .get("thinking")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
             if !thinking.is_empty() {
-                return Ok(vec![ProviderEvent::Reasoning(thinking.to_string())]);
+                events.push(ProviderEvent::Reasoning(thinking.to_string()));
             }
-            return Ok(Vec::new());
+            return Ok(events);
+        }
+        if block_type == "redacted_thinking" {
+            let Some(data) = block.get("data").and_then(Value::as_str) else {
+                return Ok(Vec::new());
+            };
+            let index = Self::event_index(event).unwrap_or(0);
+            self.blocks.insert(
+                index,
+                BlockState::Thinking {
+                    signature: None,
+                    signature_streamed: false,
+                },
+            );
+            return Ok(vec![ProviderEvent::ReasoningStart {
+                native: Some(json!({"redactedData": data})),
+            }]);
         }
         Ok(Vec::new())
     }
@@ -1108,13 +1248,35 @@ impl AnthropicStreamParser {
                     && self
                         .blocks
                         .get(&index)
-                        .is_some_and(|block| matches!(block, BlockState::Thinking))
+                        .is_some_and(|block| matches!(block, BlockState::Thinking { .. }))
                 {
                     return Ok(vec![ProviderEvent::Reasoning(thinking.to_string())]);
                 }
                 Ok(Vec::new())
             }
-            Some("signature_delta") => Ok(Vec::new()),
+            Some("signature_delta") => {
+                let index = index.unwrap_or(0);
+                let signature = delta
+                    .get("signature")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if let Some(BlockState::Thinking {
+                    signature: stored,
+                    signature_streamed,
+                }) = self.blocks.get_mut(&index)
+                {
+                    if *signature_streamed {
+                        match stored {
+                            Some(existing) => existing.push_str(signature),
+                            None => *stored = Some(signature.to_string()),
+                        }
+                    } else {
+                        *stored = Some(signature.to_string());
+                        *signature_streamed = true;
+                    }
+                }
+                Ok(Vec::new())
+            }
             Some("input_json_delta") => {
                 let partial = delta
                     .get("partial_json")
@@ -1173,6 +1335,10 @@ impl AnthropicStreamParser {
             return Vec::new();
         }
         match self.blocks.remove(&index) {
+            Some(BlockState::Thinking { signature, .. }) => vec![ProviderEvent::ReasoningEnd {
+                native: signature.map(|signature| json!({"signature": signature})),
+                text: None,
+            }],
             Some(BlockState::Tool { id, name, raw }) => vec![ProviderEvent::ToolCallFinal {
                 index: index as usize,
                 id: Some(id),
@@ -1193,14 +1359,23 @@ impl AnthropicStreamParser {
         let mut events = Vec::new();
         let open: Vec<(u64, BlockState)> = std::mem::take(&mut self.blocks).into_iter().collect();
         for (index, block) in open {
-            if let BlockState::Tool { id, name, raw } = block {
-                events.push(ProviderEvent::ToolCallFinal {
-                    index: index as usize,
-                    id: Some(id),
-                    name: Some(name),
-                    arguments: raw,
-                    header: None,
-                });
+            match block {
+                BlockState::Thinking { signature, .. } => {
+                    events.push(ProviderEvent::ReasoningEnd {
+                        native: signature.map(|signature| json!({"signature": signature})),
+                        text: None,
+                    });
+                }
+                BlockState::Tool { id, name, raw } => {
+                    events.push(ProviderEvent::ToolCallFinal {
+                        index: index as usize,
+                        id: Some(id),
+                        name: Some(name),
+                        arguments: raw,
+                        header: None,
+                    });
+                }
+                BlockState::Text => {}
             }
         }
         if let Some(usage) = self.usage.take() {
@@ -1362,7 +1537,14 @@ mod tests {
             max_tokens: DEFAULT_MAX_TOKENS,
         })
         .unwrap();
-        assert!(body.get("thinking").is_none());
+        assert_eq!(
+            body["thinking"],
+            json!({
+                "type": "adaptive",
+                "display": "summarized",
+                "block_binding": {"prefix_mismatch_behavior": "drop_block"},
+            })
+        );
         assert_eq!(body["output_config"], json!({"effort": "high"}));
         let native = headers(&config, &body, true, None);
         assert_eq!(
@@ -1370,7 +1552,7 @@ mod tests {
                 .iter()
                 .find(|(name, _)| *name == "anthropic-beta")
                 .map(|(_, value)| value.as_str()),
-            Some("interleaved-thinking-2025-05-14")
+            Some("interleaved-thinking-2025-05-14,thinking-binding-controls-2026-08-01")
         );
         assert!(
             native
@@ -1610,7 +1792,10 @@ mod tests {
         assert_eq!(body["stream"], json!(true));
         assert_eq!(body["max_tokens"], json!(32_000));
         assert_eq!(body["temperature"], json!(0.2));
-        assert!(body.get("thinking").is_none());
+        assert_eq!(
+            body["thinking"],
+            json!({"type": "adaptive", "display": "summarized"})
+        );
         assert_eq!(body["output_config"], json!({"effort": "high"}));
         assert_eq!(body["tools"][0]["name"], json!("read"));
         assert_eq!(
@@ -1618,10 +1803,19 @@ mod tests {
             json!(["path"])
         );
 
-        assert!(matches!(&events[0], ProviderEvent::Reasoning(text) if text == "thinking"));
-        assert!(matches!(&events[1], ProviderEvent::Text(text) if text == "Hi"));
+        assert!(matches!(
+            &events[0],
+            ProviderEvent::ReasoningStart { native: None }
+        ));
+        assert!(matches!(&events[1], ProviderEvent::Reasoning(text) if text == "thinking"));
         assert!(matches!(
             &events[2],
+            ProviderEvent::ReasoningEnd { native: Some(native), text: None }
+                if native == &json!({"signature": "sig"})
+        ));
+        assert!(matches!(&events[3], ProviderEvent::Text(text) if text == "Hi"));
+        assert!(matches!(
+            &events[4],
             ProviderEvent::ToolCall {
                 index: 2,
                 id: Some(id),
@@ -1630,22 +1824,22 @@ mod tests {
             } if id == "toolu_1" && name == "read"
         ));
         assert!(matches!(
-            &events[3],
+            &events[5],
             ProviderEvent::ToolCall { index: 2, id: None, name: None, arguments: Some(text) }
                 if text == "{\"file_path\":"
         ));
         assert!(matches!(
-            &events[4],
+            &events[6],
             ProviderEvent::ToolCall { index: 2, id: None, name: None, arguments: Some(text) }
                 if text == "\"a.txt\"}"
         ));
         assert!(matches!(
-            &events[5],
+            &events[7],
             ProviderEvent::ToolCallFinal { index: 2, id: Some(id), name: Some(name), arguments, header: None }
                 if id == "toolu_1" && name == "read" && arguments == "{\"file_path\":\"a.txt\"}"
         ));
         assert!(matches!(
-            &events[6],
+            &events[8],
             ProviderEvent::Usage(usage)
                 if usage.input_tokens == 17
                     && usage.cached_tokens == 5
@@ -1653,9 +1847,186 @@ mod tests {
                     && usage.total_tokens == 24
         ));
         assert!(matches!(
-            &events[7],
+            &events[9],
             ProviderEvent::Done { finish_reason: Some(reason) } if reason == "tool_use"
         ));
-        assert_eq!(events.len(), 8);
+        assert_eq!(events.len(), 10);
+    }
+    #[test]
+    fn replays_signed_and_redacted_thinking_blocks() {
+        let config = test_config("anthropic", "claude-opus-5");
+        let messages = vec![
+            ChatMessage::user("hi"),
+            ChatMessage::assistant("answer").with_reasoning(vec![
+                crate::ReasoningPart::new("plan")
+                    .with_native(json!({"signature": "sig_1"}))
+                    .with_scope("anthropic", "claude-opus-5", "anthropic"),
+                crate::ReasoningPart::new("")
+                    .with_native(json!({"redactedData": "opaque_1"}))
+                    .with_scope("anthropic", "claude-opus-5", "anthropic"),
+                crate::ReasoningPart::new("unsigned"),
+            ]),
+        ];
+        let body = build_body(&RequestBody {
+            config: &config,
+            messages: &messages,
+            tools: &[],
+            temperature: 0.0,
+            effort: None,
+            max_tokens: DEFAULT_MAX_TOKENS,
+        })
+        .unwrap();
+        assert_eq!(
+            body["messages"][1]["content"],
+            json!([
+                {"type": "thinking", "thinking": "plan", "signature": "sig_1"},
+                {"type": "redacted_thinking", "data": "opaque_1"},
+                {"type": "text", "text": "answer"},
+            ])
+        );
+    }
+
+    #[test]
+    fn replayed_thinking_is_scoped_and_empty_signatures_match_upstream() {
+        let config = test_config("anthropic", "claude-opus-5");
+        let messages = vec![ChatMessage::assistant("answer").with_reasoning(vec![
+            crate::ReasoningPart::new("wrong route")
+                .with_native(json!({"signature": "sig_1"}))
+                .with_scope("openai", "gpt-5", "anthropic"),
+            crate::ReasoningPart::new("streamed empty")
+                .with_native(json!({"signature": ""}))
+                .with_scope("anthropic", "claude-opus-5", "anthropic"),
+        ])];
+        let body = build_body(&RequestBody {
+            config: &config,
+            messages: &messages,
+            tools: &[],
+            temperature: 0.0,
+            effort: None,
+            max_tokens: DEFAULT_MAX_TOKENS,
+        })
+        .unwrap();
+        assert_eq!(
+            body["messages"][0]["content"],
+            json!([
+                {"type": "thinking", "thinking": "streamed empty", "signature": ""},
+                {"type": "text", "text": "answer"},
+            ])
+        );
+
+        let compatible = test_config("moonshotai", "kimi-k2.6");
+        let messages = vec![
+            ChatMessage::assistant("answer")
+                .with_reasoning(vec![crate::ReasoningPart::new("unsigned")]),
+        ];
+        let body = build_body(&RequestBody {
+            config: &compatible,
+            messages: &messages,
+            tools: &[],
+            temperature: 0.0,
+            effort: None,
+            max_tokens: DEFAULT_MAX_TOKENS,
+        })
+        .unwrap();
+        assert_eq!(
+            body["messages"][0]["content"],
+            json!([
+                {"type": "thinking", "thinking": "unsigned", "signature": ""},
+                {"type": "text", "text": "answer"},
+            ])
+        );
+
+        let messages = vec![
+            ChatMessage::assistant("answer")
+                .with_reasoning(vec![crate::ReasoningPart::new("unsigned")]),
+        ];
+        let body = build_body(&RequestBody {
+            config: &config,
+            messages: &messages,
+            tools: &[],
+            temperature: 0.0,
+            effort: None,
+            max_tokens: DEFAULT_MAX_TOKENS,
+        })
+        .unwrap();
+        assert_eq!(
+            body["messages"][0]["content"],
+            json!([{"type": "text", "text": "answer"}])
+        );
+    }
+
+    #[test]
+    fn stream_parser_emits_reasoning_metadata_for_signatures_and_redacted_blocks() {
+        let mut parser = AnthropicStreamParser::default();
+        let mut events = Vec::new();
+        for frame in [
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"plan"}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig_1"}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":""}}"#,
+            r#"{"type":"content_block_stop","index":0}"#,
+            r#"{"type":"content_block_start","index":1,"content_block":{"type":"redacted_thinking","data":"opaque_1"}}"#,
+            r#"{"type":"content_block_stop","index":1}"#,
+        ] {
+            events.extend(parser.parse_event(frame).unwrap());
+        }
+        assert_eq!(
+            events,
+            vec![
+                ProviderEvent::ReasoningStart {
+                    native: Some(json!({"signature": ""}))
+                },
+                ProviderEvent::Reasoning("plan".to_string()),
+                ProviderEvent::ReasoningEnd {
+                    native: Some(json!({"signature": "sig_1"})),
+                    text: None,
+                },
+                ProviderEvent::ReasoningStart {
+                    native: Some(json!({"redactedData": "opaque_1"}))
+                },
+                ProviderEvent::ReasoningEnd {
+                    native: None,
+                    text: None,
+                },
+            ]
+        );
+        assert!(matches!(
+            &events[1],
+            ProviderEvent::Reasoning(text) if text == "plan"
+        ));
+        assert!(matches!(
+            &events[2],
+            ProviderEvent::ReasoningEnd { native: Some(native), .. }
+                if native == &json!({"signature": "sig_1"})
+        ));
+    }
+
+    #[test]
+    fn adaptive_thinking_gates_follow_claude_versions() {
+        for (model, expected) in [
+            ("claude-sonnet-4-6", true),
+            ("claude-opus-4-8", true),
+            ("claude-opus-5", true),
+            ("claude-sonnet-4-5", false),
+            ("claude-3-7-sonnet", false),
+            ("kimi-k2.6", false),
+        ] {
+            let config = test_config("anthropic", model);
+            let body = build_body(&RequestBody {
+                config: &config,
+                messages: &[ChatMessage::user("hi")],
+                tools: &[],
+                temperature: 0.0,
+                effort: Some("low"),
+                max_tokens: DEFAULT_MAX_TOKENS,
+            })
+            .unwrap();
+            assert_eq!(body.get("thinking").is_some(), expected, "{model}: {body}");
+            assert_eq!(
+                body.get("output_config").is_some(),
+                expected,
+                "{model}: {body}"
+            );
+        }
     }
 }

@@ -10,7 +10,7 @@
 //! `session/history.ts` boundary loading over this ordered record).
 
 use serde_json::{Value, json};
-use stark_providers::ChatMessage;
+use stark_providers::{ChatMessage, ReasoningPart};
 use stark_store::rollout::{
     CompactedPayload, EventMsgPayload, ResponseItemPayload, RolloutItem, RolloutLine,
     RolloutWriter, TokenUsagePayload,
@@ -131,31 +131,39 @@ pub async fn record_assistant_with_id(
     .await
 }
 
-pub async fn record_reasoning(
+/// Records each reasoning part with its flat provider-native replay state.
+pub async fn record_reasoning_parts(
     store: &stark_store::ChatStore,
     writer: &mut RolloutWriter,
     chat_id: &str,
-    text: &str,
+    parts: &[ReasoningPart],
 ) {
-    if text.trim().is_empty() {
-        return;
-    }
-    record(
-        store,
-        writer,
-        chat_id,
-        RolloutItem::ResponseItem {
-            payload: ResponseItemPayload::Reasoning {
-                id: None,
-                summary: vec![stark_store::rollout::ReasoningSummary {
-                    text: text.to_string(),
-                }],
-                content: Some(text.to_string()),
+    for part in parts {
+        if part.text.trim().is_empty() && part.native.is_none() {
+            continue;
+        }
+        record(
+            store,
+            writer,
+            chat_id,
+            RolloutItem::ResponseItem {
+                payload: ResponseItemPayload::Reasoning {
+                    id: None,
+                    summary: vec![stark_store::rollout::ReasoningSummary {
+                        text: part.text.clone(),
+                    }],
+                    content: (!part.text.is_empty()).then(|| part.text.clone()),
+                    native: part.native.clone(),
+                    native_start: part.native_start.clone(),
+                    metadata_key: part.metadata_key.clone(),
+                    provider: part.provider.clone(),
+                    model: part.model.clone(),
+                },
+                metadata: None,
             },
-            metadata: None,
-        },
-    )
-    .await;
+        )
+        .await;
+    }
 }
 
 pub async fn record_function_call(
@@ -591,6 +599,11 @@ mod tests {
                             text: "thinking".to_string(),
                         }],
                         content: None,
+                        native: None,
+                        native_start: None,
+                        metadata_key: None,
+                        provider: None,
+                        model: None,
                     },
                     metadata: None,
                 },

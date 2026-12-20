@@ -2,18 +2,19 @@
 //!
 //! Ports upstream `vendor/opencode/packages/ai/src/protocols/open-responses.ts`
 //! and the OpenAI-compatible surface in `openai-responses.ts` for Stark's
-//! message/tool contract. Hosted tools, namespaces, async tools, persistent
-//! reasoning, compaction checkpoints and native reasoning replay are not yet
-//! represented by Stark's `ChatMessage`; everything else follows upstream
-//! lowering and stream event normalization.
+//! message/tool contract, including stateless (`store: false`) encrypted
+//! reasoning replay (`include: ["reasoning.encrypted_content"]`). Hosted
+//! tools, namespaces, async tools, persistent reasoning and compaction
+//! checkpoints are not yet represented by Stark's `ChatMessage`; everything
+//! else follows upstream lowering and stream event normalization.
 
 use std::collections::{HashMap, HashSet};
 
 use serde_json::{Map, Value, json};
 
 use crate::{
-    ChatMessage, FreeformCustom, ProviderConfig, ProviderError, ProviderEvent, Usage, js_json,
-    normalize_reasoning_effort,
+    ChatMessage, FreeformCustom, ProviderConfig, ProviderError, ProviderEvent, ProviderProtocol,
+    Usage, js_json, normalize_reasoning_effort,
 };
 
 pub(crate) fn endpoint(config: &ProviderConfig) -> String {
@@ -97,6 +98,50 @@ pub(crate) fn lower_tools(
     (tools, customs)
 }
 
+fn valid_reasoning_item_id(metadata: &Map<String, Value>) -> Option<&str> {
+    let id = metadata.get("itemId").and_then(Value::as_str)?;
+    let separator = id.find('_')?;
+    (separator > 0 && separator < id.len() - 1).then_some(id)
+}
+
+/// Lower one reasoning part to an Open Responses input item (upstream
+/// `lowerReasoning`). Parts without same-route native state are skipped.
+fn lower_reasoning(
+    part: &crate::ReasoningPart,
+    config: &ProviderConfig,
+) -> Option<Map<String, Value>> {
+    let metadata_key = crate::metadata_key(ProviderProtocol::OpenAiResponses, config);
+    if !part.can_replay(config, &metadata_key) {
+        return None;
+    }
+    let metadata = part.native.as_ref()?.as_object()?;
+    let id = valid_reasoning_item_id(metadata);
+    let encrypted = match metadata.get("reasoningEncryptedContent") {
+        Some(Value::String(value)) => Some(Value::String(value.clone())),
+        Some(Value::Null) => Some(Value::Null),
+        _ => None,
+    };
+    let has_encrypted = matches!(encrypted, Some(Value::String(_)));
+    if part.text.is_empty() && !has_encrypted {
+        return None;
+    }
+    let mut item = Map::new();
+    item.insert("type".to_string(), Value::String("reasoning".to_string()));
+    if let Some(id) = id {
+        item.insert("id".to_string(), Value::String(id.to_string()));
+    }
+    let summary = if part.text.is_empty() {
+        Vec::new()
+    } else {
+        vec![json!({"type": "summary_text", "text": part.text})]
+    };
+    item.insert("summary".to_string(), Value::Array(summary));
+    if let Some(encrypted) = encrypted {
+        item.insert("encrypted_content".to_string(), encrypted);
+    }
+    Some(item)
+}
+
 pub(crate) fn build_body(input: &RequestBody<'_>) -> Result<Value, ProviderError> {
     let mut items: Vec<Value> = Vec::new();
     let mut custom_calls: HashMap<String, bool> = HashMap::new();
@@ -140,6 +185,35 @@ pub(crate) fn build_body(input: &RequestBody<'_>) -> Result<Value, ProviderError
                 }
             }
             "assistant" => {
+                let mut reasoning_indices: HashMap<String, usize> = HashMap::new();
+                for part in &message.reasoning {
+                    let Some(item) = lower_reasoning(part, input.config) else {
+                        continue;
+                    };
+                    let id = item.get("id").and_then(Value::as_str).map(str::to_string);
+                    if let Some(id) = id.as_deref()
+                        && let Some(&index) = reasoning_indices.get(id)
+                        && let Some(existing) = items[index].as_object_mut()
+                    {
+                        if let Some(summary) = item.get("summary").and_then(Value::as_array)
+                            && let Some(target) =
+                                existing.get_mut("summary").and_then(Value::as_array_mut)
+                        {
+                            target.extend(summary.iter().cloned());
+                        }
+                        if let Some(Value::String(encrypted)) = item.get("encrypted_content") {
+                            existing.insert(
+                                "encrypted_content".to_string(),
+                                Value::String(encrypted.clone()),
+                            );
+                        }
+                        continue;
+                    }
+                    if let Some(id) = id {
+                        reasoning_indices.insert(id, items.len());
+                    }
+                    items.push(Value::Object(item));
+                }
                 if let Some(text) = message.content.as_deref()
                     && !text.is_empty()
                 {
@@ -199,6 +273,11 @@ pub(crate) fn build_body(input: &RequestBody<'_>) -> Result<Value, ProviderError
     let mut body = Map::new();
     body.insert("model".to_string(), json!(input.config.model));
     body.insert("input".to_string(), Value::Array(items));
+    body.insert("store".to_string(), json!(false));
+    body.insert(
+        "include".to_string(),
+        json!(["reasoning.encrypted_content"]),
+    );
     body.insert("stream".to_string(), json!(true));
     if let Some(max_tokens) = input.max_output_tokens {
         body.insert("max_output_tokens".to_string(), json!(max_tokens));
@@ -480,6 +559,13 @@ impl ResponsesStreamParser {
         Ok(vec![ProviderEvent::Reasoning(text.to_string())])
     }
 
+    fn reasoning_native(item_id: &str, encrypted: Option<&Value>) -> Value {
+        json!({
+            "itemId": item_id,
+            "reasoningEncryptedContent": encrypted.cloned().unwrap_or(Value::Null),
+        })
+    }
+
     fn on_output_item_added(
         &mut self,
         event: &Map<String, Value>,
@@ -502,8 +588,15 @@ impl ResponsesStreamParser {
                 Ok(Vec::new())
             }
             "reasoning" => {
-                self.reasoning_ids.insert(resolved);
-                Ok(Vec::new())
+                if !self.reasoning_ids.insert(resolved.clone()) {
+                    return Ok(Vec::new());
+                }
+                Ok(vec![ProviderEvent::ReasoningStart {
+                    native: Some(Self::reasoning_native(
+                        &resolved,
+                        item.get("encrypted_content"),
+                    )),
+                }])
             }
             "function_call" | "custom_tool_call" => {
                 let Some(call_id) = item
@@ -621,19 +714,28 @@ impl ResponsesStreamParser {
             }
             "function_call" | "custom_tool_call" => self.finish_tool_item(resolved, item),
             "reasoning" => {
-                if self.reasoning_streamed.contains(resolved) {
-                    return Vec::new();
-                }
+                let opened = self.reasoning_ids.remove(resolved);
+                let streamed = self.reasoning_streamed.remove(resolved);
                 let summary = join_reasoning_parts(item.get("summary"), "summary_text");
                 let content = join_reasoning_parts(item.get("content"), "reasoning_text");
                 let text = summary.or(content);
-                if let Some(text) = text
-                    && !text.is_empty()
-                {
-                    self.reasoning_streamed.insert(resolved.to_string());
-                    return vec![ProviderEvent::Reasoning(text)];
+                let metadata = Self::reasoning_native(resolved, item.get("encrypted_content"));
+                let mut events = Vec::new();
+                if !opened {
+                    events.push(ProviderEvent::ReasoningStart {
+                        native: Some(metadata.clone()),
+                    });
                 }
-                Vec::new()
+                if let Some(text) = text.as_deref().filter(|text| !text.is_empty())
+                    && !streamed
+                {
+                    events.push(ProviderEvent::Reasoning(text.to_string()));
+                }
+                events.push(ProviderEvent::ReasoningEnd {
+                    native: Some(metadata),
+                    text,
+                });
+                events
             }
             _ => Vec::new(),
         }
@@ -905,6 +1007,34 @@ impl ResponsesStreamParser {
                 state.finalized = true;
             }
         }
+        let mut open_reasoning: Vec<(u64, String)> = self
+            .output_items
+            .iter()
+            .filter(|(_, id)| self.reasoning_ids.contains(*id))
+            .map(|(index, id)| (*index, id.clone()))
+            .collect();
+        open_reasoning.sort_by_key(|(index, _)| *index);
+        if open_reasoning.is_empty() {
+            let mut fallback: Vec<String> = self.reasoning_ids.iter().cloned().collect();
+            fallback.sort();
+            for id in fallback {
+                self.reasoning_ids.remove(&id);
+                self.reasoning_streamed.remove(&id);
+                events.push(ProviderEvent::ReasoningEnd {
+                    native: None,
+                    text: None,
+                });
+            }
+        } else {
+            for (_, id) in open_reasoning {
+                self.reasoning_ids.remove(&id);
+                self.reasoning_streamed.remove(&id);
+                events.push(ProviderEvent::ReasoningEnd {
+                    native: None,
+                    text: None,
+                });
+            }
+        }
         if let Some(usage) = response
             .and_then(|response| response.get("usage"))
             .filter(|usage| !usage.is_null())
@@ -1148,6 +1278,8 @@ mod tests {
                     {"type": "message", "role": "developer", "content": "Late update"},
                     {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Next"}]},
                 ],
+                "store": false,
+                "include": ["reasoning.encrypted_content"],
                 "stream": true,
                 "max_output_tokens": 1024,
                 "temperature": 0.2,
@@ -1446,6 +1578,8 @@ mod tests {
         assert_eq!(header("x-api-key"), None);
         assert_eq!(header("anthropic-version"), None);
         assert_eq!(body["model"], json!("gpt-5"));
+        assert_eq!(body["store"], json!(false));
+        assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
         assert_eq!(body["stream"], json!(true));
         assert_eq!(body["temperature"], json!(0.2));
         assert_eq!(body["reasoning"], json!({"effort": "high"}));
@@ -1464,10 +1598,21 @@ mod tests {
         assert_eq!(body["tools"][0]["strict"], json!(false));
         assert_eq!(body["tools"][0]["parameters"]["required"], json!(["path"]));
 
-        assert!(matches!(&events[0], ProviderEvent::Reasoning(text) if text == "think"));
-        assert!(matches!(&events[1], ProviderEvent::Text(text) if text == "Hi"));
+        assert!(matches!(
+            &events[0],
+            ProviderEvent::ReasoningStart { native: Some(native) }
+                if native == &json!({"itemId": "rs_1", "reasoningEncryptedContent": null})
+        ));
+        assert!(matches!(&events[1], ProviderEvent::Reasoning(text) if text == "think"));
         assert!(matches!(
             &events[2],
+            ProviderEvent::ReasoningEnd { native: Some(native), text: Some(text) }
+                if native == &json!({"itemId": "rs_1", "reasoningEncryptedContent": null})
+                    && text == "think"
+        ));
+        assert!(matches!(&events[3], ProviderEvent::Text(text) if text == "Hi"));
+        assert!(matches!(
+            &events[4],
             ProviderEvent::ToolCall {
                 index: 0,
                 id: Some(id),
@@ -1476,22 +1621,22 @@ mod tests {
             } if id == "call_abc" && name == "read"
         ));
         assert!(matches!(
-            &events[3],
+            &events[5],
             ProviderEvent::ToolCall { index: 0, id: None, name: None, arguments: Some(text) }
                 if text == "{\"file_path\":"
         ));
         assert!(matches!(
-            &events[4],
+            &events[6],
             ProviderEvent::ToolCall { index: 0, id: None, name: None, arguments: Some(text) }
                 if text == "\"a.txt\"}"
         ));
         assert!(matches!(
-            &events[5],
+            &events[7],
             ProviderEvent::ToolCallFinal { index: 0, id: Some(id), name: Some(name), arguments, header: None }
                 if id == "call_abc" && name == "read" && arguments == "{\"file_path\":\"a.txt\"}"
         ));
         assert!(matches!(
-            &events[6],
+            &events[8],
             ProviderEvent::Usage(usage)
                 if usage.input_tokens == 12
                     && usage.cached_tokens == 4
@@ -1500,10 +1645,10 @@ mod tests {
                     && usage.total_tokens == 17
         ));
         assert!(matches!(
-            &events[7],
+            &events[9],
             ProviderEvent::Done { finish_reason: Some(reason) } if reason == "tool-calls"
         ));
-        assert_eq!(events.len(), 8);
+        assert_eq!(events.len(), 10);
     }
 
     #[tokio::test]
@@ -1546,6 +1691,147 @@ mod tests {
         assert!(matches!(
             events.last(),
             Some(ProviderEvent::Done { finish_reason: Some(reason) }) if reason == "tool-calls"
+        ));
+    }
+    #[test]
+    fn replays_encrypted_reasoning_items_and_merges_duplicate_ids() {
+        let config = test_config("openai", "gpt-5");
+        let messages = vec![
+            ChatMessage::user("hi"),
+            ChatMessage::assistant_tool_calls(
+                None,
+                vec![ToolCall::function("call.1", "read", "{}")],
+            )
+            .with_reasoning(vec![
+                crate::ReasoningPart::new("plan")
+                    .with_native(json!({
+                        "itemId": "rs_1",
+                        "reasoningEncryptedContent": "state",
+                    }))
+                    .with_scope("openai", "gpt-5", "openai"),
+                crate::ReasoningPart::new("")
+                    .with_native(json!({
+                        "itemId": "rs_2",
+                        "reasoningEncryptedContent": "opaque",
+                    }))
+                    .with_scope("openai", "gpt-5", "openai"),
+                crate::ReasoningPart::new("more")
+                    .with_native(json!({
+                        "itemId": "rs_1",
+                        "reasoningEncryptedContent": "state-2",
+                    }))
+                    .with_scope("openai", "gpt-5", "openai"),
+                crate::ReasoningPart::new("wrong route")
+                    .with_native(json!({
+                        "itemId": "rs_3",
+                        "reasoningEncryptedContent": "other",
+                    }))
+                    .with_scope("anthropic", "claude-opus-5", "openai"),
+                crate::ReasoningPart::new("plain"),
+            ]),
+        ];
+        let customs = HashMap::new();
+        let body = build_body(&RequestBody {
+            config: &config,
+            messages: &messages,
+            tools: &[],
+            customs: &customs,
+            temperature: 0.0,
+            effort: None,
+            verbosity: None,
+            max_output_tokens: None,
+        })
+        .unwrap();
+        assert_eq!(
+            body["input"],
+            json!([
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+                {
+                    "type": "reasoning",
+                    "id": "rs_1",
+                    "summary": [
+                        {"type": "summary_text", "text": "plan"},
+                        {"type": "summary_text", "text": "more"},
+                    ],
+                    "encrypted_content": "state-2",
+                },
+                {
+                    "type": "reasoning",
+                    "id": "rs_2",
+                    "summary": [],
+                    "encrypted_content": "opaque",
+                },
+                {"type": "function_call", "call_id": "call.1", "name": "read", "arguments": "{}", "status": "completed"},
+            ])
+        );
+    }
+
+    #[test]
+    fn stream_parser_preserves_encrypted_reasoning_and_done_only_items() {
+        let mut parser = ResponsesStreamParser::default();
+        let mut events = Vec::new();
+        for frame in [
+            r#"{"type":"response.output_item.added","output_index":0,"item":{"id":"rs_1","type":"reasoning"}}"#,
+            r#"{"type":"response.reasoning_summary_text.delta","item_id":"rs_1","output_index":0,"summary_index":0,"delta":"think"}"#,
+            r#"{"type":"response.output_item.done","output_index":0,"item":{"id":"rs_1","type":"reasoning","summary":[{"type":"summary_text","text":"think"}],"encrypted_content":"encrypted-state"}}"#,
+            r#"{"type":"response.output_item.done","output_index":1,"item":{"id":"rs_2","type":"reasoning","encrypted_content":"opaque"}}"#,
+        ] {
+            events.extend(parser.parse_event(frame).unwrap());
+        }
+        assert_eq!(
+            events,
+            vec![
+                ProviderEvent::ReasoningStart {
+                    native: Some(json!({"itemId": "rs_1", "reasoningEncryptedContent": null}))
+                },
+                ProviderEvent::Reasoning("think".to_string()),
+                ProviderEvent::ReasoningEnd {
+                    native: Some(
+                        json!({"itemId": "rs_1", "reasoningEncryptedContent": "encrypted-state"})
+                    ),
+                    text: Some("think".to_string()),
+                },
+                ProviderEvent::ReasoningStart {
+                    native: Some(json!({"itemId": "rs_2", "reasoningEncryptedContent": "opaque"}))
+                },
+                ProviderEvent::ReasoningEnd {
+                    native: Some(json!({"itemId": "rs_2", "reasoningEncryptedContent": "opaque"})),
+                    text: None,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn stream_parser_closes_open_reasoning_on_response_completion() {
+        let mut parser = ResponsesStreamParser::default();
+        let mut events = parser
+            .parse_event(
+                r#"{"type":"response.output_item.added","output_index":0,"item":{"id":"rs_1","type":"reasoning"}}"#,
+            )
+            .unwrap();
+        events.extend(
+            parser
+                .parse_event(
+                    r#"{"type":"response.reasoning_summary_text.delta","item_id":"rs_1","output_index":0,"summary_index":0,"delta":"think"}"#,
+                )
+                .unwrap(),
+        );
+        events.extend(
+            parser
+                .parse_event(r#"{"type":"response.completed","response":{"id":"resp_1"}}"#)
+                .unwrap(),
+        );
+        assert!(matches!(
+            &events[2],
+            ProviderEvent::ReasoningEnd {
+                native: None,
+                text: None
+            }
+        ));
+        assert!(matches!(
+            &events[3],
+            ProviderEvent::Done { finish_reason: Some(reason) } if reason == "stop"
         ));
     }
 }

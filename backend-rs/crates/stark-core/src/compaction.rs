@@ -2552,6 +2552,7 @@ mod tests {
             kind: EntryKind::Assistant {
                 text: text.to_string(),
                 calls: Vec::new(),
+                reasoning: Vec::new(),
                 tokens,
                 model: Some(ModelRef {
                     provider_id: "p1".to_string(),

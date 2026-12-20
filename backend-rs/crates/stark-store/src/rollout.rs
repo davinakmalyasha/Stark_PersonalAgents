@@ -88,6 +88,23 @@ pub enum ResponseItemPayload {
         summary: Vec<ReasoningSummary>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         content: Option<String>,
+        /// Flat provider-owned replay state (upstream session message `native`:
+        /// Anthropic thinking signature / redactedData, Responses item id and
+        /// encrypted reasoning content).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        native: Option<Value>,
+        /// Provider-native metadata present when the reasoning part opened
+        /// (upstream stream `reasoning-start` native).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        native_start: Option<Value>,
+        /// Route metadata key that produced `native`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metadata_key: Option<String>,
+        /// Producing provider id and model id for upstream `canReplay`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
     },
     FunctionCall {
         #[serde(default, skip_serializing_if = "Option::is_none")]

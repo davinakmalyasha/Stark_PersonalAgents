@@ -7,14 +7,14 @@
 //! session record (ordinal = seq), so history folds over rollout lines
 //! instead of SQL rows.
 //
-//! DIVERGES FROM vendor/opencode (packages/core/src/session/history.ts):
-//! Stark assistant messages have no per-part native metadata or reasoning
-//! replay, and dangling tool calls get a synthesized interrupted result so
-//! OpenAI-format providers accept the transcript (upstream drops unran
-//! calls on a cut tail instead).
+//! Assistant reasoning parts retain flat provider-native replay metadata
+//! (`native`, scoped by producing provider/model/metadata key) as upstream
+//! `SessionMessage.AssistantReasoning.native` does. Dangling tool calls get a
+//! synthesized interrupted result so OpenAI-format providers accept the
+//! transcript (upstream drops unran calls on a cut tail instead).
 
 use serde_json::Value;
-use stark_providers::{ChatMessage, ImagePart, ToolCall};
+use stark_providers::{ChatMessage, ImagePart, ReasoningPart, ToolCall};
 use stark_store::rollout::{
     EventMsgPayload, ResponseItemPayload, RolloutItem, RolloutLine, TokenUsagePayload,
 };
@@ -146,6 +146,8 @@ pub enum EntryKind {
     Assistant {
         text: String,
         calls: Vec<Call>,
+        /// Ordered reasoning parts with provider-native replay state.
+        reasoning: Vec<ReasoningPart>,
         tokens: Option<Tokens>,
         model: Option<ModelRef>,
         agent: Option<String>,
@@ -347,7 +349,9 @@ pub fn entries_from_rollout(lines: &[RolloutLine]) -> Vec<Entry> {
         std::collections::HashMap::new();
     let mut current_agent: Option<String> = None;
     let mut assistant_open = false;
+    let mut pending_reasoning: Vec<ReasoningPart> = Vec::new();
 
+    #[allow(clippy::too_many_arguments)]
     fn take_assistant(
         entries: &mut Vec<Entry>,
         seq: i64,
@@ -355,6 +359,7 @@ pub fn entries_from_rollout(lines: &[RolloutLine]) -> Vec<Entry> {
         model: Option<ModelRef>,
         agent: &Option<String>,
         pending: &mut Option<Tokens>,
+        reasoning: &mut Vec<ReasoningPart>,
     ) {
         let entry = Entry {
             id: format!("m{seq}"),
@@ -364,6 +369,7 @@ pub fn entries_from_rollout(lines: &[RolloutLine]) -> Vec<Entry> {
             kind: EntryKind::Assistant {
                 text: String::new(),
                 calls: Vec::new(),
+                reasoning: std::mem::take(reasoning),
                 tokens: pending.take(),
                 model,
                 agent: agent.clone(),
@@ -399,6 +405,7 @@ pub fn entries_from_rollout(lines: &[RolloutLine]) -> Vec<Entry> {
                     // Upstream runner/to-llm-message.ts replays a
                     // synthetic message as a user message.
                     assistant_open = false;
+                    pending_reasoning.clear();
                     entries.push(Entry {
                         id: format!("m{seq}"),
                         seq,
@@ -418,6 +425,7 @@ pub fn entries_from_rollout(lines: &[RolloutLine]) -> Vec<Entry> {
                     // Upstream runner/to-llm-message.ts replays a
                     // skill activation as a user message.
                     assistant_open = false;
+                    pending_reasoning.clear();
                     entries.push(Entry {
                         id: format!("m{seq}"),
                         seq,
@@ -450,6 +458,7 @@ pub fn entries_from_rollout(lines: &[RolloutLine]) -> Vec<Entry> {
                     // once via their completion notice instead.
                     if let Some((command, false)) = pending_shells.remove(shell_id) {
                         assistant_open = false;
+                        pending_reasoning.clear();
                         entries.push(Entry {
                             id: format!("m{seq}"),
                             seq,
@@ -470,6 +479,7 @@ pub fn entries_from_rollout(lines: &[RolloutLine]) -> Vec<Entry> {
                     // Upstream runner/to-llm-message.ts replays a
                     // location switch as a user message.
                     assistant_open = false;
+                    pending_reasoning.clear();
                     entries.push(Entry {
                         id: format!("m{seq}"),
                         seq,
@@ -497,6 +507,7 @@ pub fn entries_from_rollout(lines: &[RolloutLine]) -> Vec<Entry> {
                     .clone()
                     .unwrap_or_else(|| format!("m{}", pending_running_seq.take().unwrap_or(seq)));
                 assistant_open = false;
+                pending_reasoning.clear();
                 let compaction = CompactionEntry {
                     status: payload.status.clone(),
                     reason: payload.reason.clone(),
@@ -579,6 +590,7 @@ pub fn entries_from_rollout(lines: &[RolloutLine]) -> Vec<Entry> {
                         match role.as_str() {
                             "user" => {
                                 assistant_open = false;
+                                pending_reasoning.clear();
                                 if is_internal_followup_text(&text) {
                                     continue;
                                 }
@@ -595,6 +607,7 @@ pub fn entries_from_rollout(lines: &[RolloutLine]) -> Vec<Entry> {
                             }
                             "system" => {
                                 assistant_open = false;
+                                pending_reasoning.clear();
                                 if let Some(synthetic) = synthetic {
                                     entries.push(Entry {
                                         id: format!("m{seq}"),
@@ -659,6 +672,7 @@ pub fn entries_from_rollout(lines: &[RolloutLine]) -> Vec<Entry> {
                                         Some(model_ref.clone()),
                                         &current_agent,
                                         &mut pending_usage,
+                                        &mut pending_reasoning,
                                     );
                                     assistant_open = true;
                                 }
@@ -706,6 +720,7 @@ pub fn entries_from_rollout(lines: &[RolloutLine]) -> Vec<Entry> {
                                 model_ref,
                                 &current_agent,
                                 &mut pending_usage,
+                                &mut pending_reasoning,
                             );
                             assistant_open = true;
                         }
@@ -741,7 +756,38 @@ pub fn entries_from_rollout(lines: &[RolloutLine]) -> Vec<Entry> {
                             }
                         }
                     }
-                    ResponseItemPayload::Reasoning { .. } => {}
+                    ResponseItemPayload::Reasoning {
+                        summary,
+                        content,
+                        native,
+                        native_start,
+                        metadata_key,
+                        provider,
+                        model,
+                        ..
+                    } => {
+                        let text = content
+                            .clone()
+                            .filter(|text| !text.trim().is_empty())
+                            .unwrap_or_else(|| {
+                                summary
+                                    .iter()
+                                    .map(|part| part.text.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join("\n\n")
+                            });
+                        if !text.is_empty() || native.is_some() {
+                            pending_reasoning.push(ReasoningPart {
+                                text,
+                                native: native.clone(),
+                                native_start: native_start.clone(),
+                                provider: provider.clone(),
+                                model: model.clone(),
+                                metadata_key: metadata_key.clone(),
+                            });
+                        }
+                        assistant_open = false;
+                    }
                 }
             }
         }
@@ -802,6 +848,7 @@ fn entry_from_value(value: &Value, seq: i64, tail_index: usize) -> Option<Entry>
                 kind: EntryKind::Assistant {
                     text: content_text(value.get("content").unwrap_or(&Value::Null)),
                     calls,
+                    reasoning: Vec::new(),
                     tokens: None,
                     model: None,
                     agent: None,
@@ -818,6 +865,7 @@ fn entry_from_value(value: &Value, seq: i64, tail_index: usize) -> Option<Entry>
                 origin: None,
                 kind: EntryKind::Assistant {
                     text: String::new(),
+                    reasoning: Vec::new(),
                     calls: vec![Call {
                         id: call_id,
                         name: value
@@ -1212,8 +1260,18 @@ pub fn to_llm_messages(entries: &[Entry]) -> Vec<ChatMessage> {
                     out.push(ChatMessage::user_with_images(text.clone(), images.clone()));
                 }
             }
-            EntryKind::Assistant { text, calls, .. } => {
-                if text.is_empty() && calls.is_empty() {
+            EntryKind::Assistant {
+                text,
+                calls,
+                reasoning,
+                ..
+            } => {
+                let reasoning: Vec<ReasoningPart> = reasoning
+                    .iter()
+                    .filter(|part| !part.text.is_empty() || part.native.is_some())
+                    .cloned()
+                    .collect();
+                if text.is_empty() && calls.is_empty() && reasoning.is_empty() {
                     continue;
                 }
                 let defined: Vec<ToolCall> = calls
@@ -1224,12 +1282,15 @@ pub fn to_llm_messages(entries: &[Entry]) -> Vec<ChatMessage> {
                     })
                     .collect();
                 if defined.is_empty() {
-                    out.push(ChatMessage::assistant(text.clone()));
+                    out.push(ChatMessage::assistant(text.clone()).with_reasoning(reasoning));
                 } else {
-                    out.push(ChatMessage::assistant_tool_calls(
-                        (!text.is_empty()).then(|| text.clone()),
-                        defined,
-                    ));
+                    out.push(
+                        ChatMessage::assistant_tool_calls(
+                            (!text.is_empty()).then(|| text.clone()),
+                            defined,
+                        )
+                        .with_reasoning(reasoning),
+                    );
                     for call in calls {
                         if let Some(output) = &call.output {
                             out.push(ChatMessage::tool(call.id.clone(), output.clone()));
@@ -1452,6 +1513,90 @@ mod tests {
         assert!(clipped.ends_with("\n[truncated]"));
         assert_eq!(clipped.chars().count(), 1_250 + "\n[truncated]".len());
         assert_eq!(truncate_tool_output("short"), "short");
+    }
+
+    #[test]
+    fn folds_reasoning_native_metadata_into_assistant_messages() {
+        let reasoning = line(RolloutItem::ResponseItem {
+            payload: ResponseItemPayload::Reasoning {
+                id: None,
+                summary: vec![stark_store::rollout::ReasoningSummary {
+                    text: "plan".to_string(),
+                }],
+                content: Some("plan".to_string()),
+                native: Some(json!({"signature": "sig_1"})),
+                native_start: None,
+                metadata_key: Some("anthropic".to_string()),
+                provider: Some("anthropic".to_string()),
+                model: Some("claude-opus-5".to_string()),
+            },
+            metadata: None,
+        });
+        let assistant = line(RolloutItem::ResponseItem {
+            payload: ResponseItemPayload::Message {
+                id: None,
+                role: "assistant".to_string(),
+                content: Value::String("answer".to_string()),
+                provider: Some("anthropic".to_string()),
+                model: Some("claude-opus-5".to_string()),
+                stop_reason: Some("end_turn".to_string()),
+            },
+            metadata: None,
+        });
+        let entries = entries_from_rollout(&[user("hi"), reasoning.clone(), assistant]);
+        let EntryKind::Assistant {
+            reasoning: folded, ..
+        } = &entries[1].kind
+        else {
+            panic!("expected assistant entry");
+        };
+        assert_eq!(folded.len(), 1);
+        assert_eq!(folded[0].text, "plan");
+        assert_eq!(folded[0].native, Some(json!({"signature": "sig_1"})));
+        assert_eq!(folded[0].provider.as_deref(), Some("anthropic"));
+        assert_eq!(folded[0].model.as_deref(), Some("claude-opus-5"));
+        assert_eq!(folded[0].metadata_key.as_deref(), Some("anthropic"));
+        let messages = to_llm_messages(&entries);
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[1].content.as_deref(), Some("answer"));
+        assert_eq!(messages[1].reasoning, vec![folded[0].clone()]);
+
+        // Reasoning attached to a tool-call turn follows the same path.
+        let entries =
+            entries_from_rollout(&[user("hi"), reasoning, call("c1"), output("c1", "ok")]);
+        let messages = to_llm_messages(&entries);
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[1].reasoning.len(), 1);
+        assert_eq!(
+            messages[1].reasoning[0].native,
+            Some(json!({"signature": "sig_1"}))
+        );
+        assert_eq!(messages[1].tool_calls.as_ref().unwrap()[0].id, "c1");
+
+        // A reasoning-only line before a user turn stays dropped.
+        let entries = entries_from_rollout(&[
+            user("hi"),
+            line(RolloutItem::ResponseItem {
+                payload: ResponseItemPayload::Reasoning {
+                    id: None,
+                    summary: vec![stark_store::rollout::ReasoningSummary {
+                        text: "cut".to_string(),
+                    }],
+                    content: None,
+                    native: Some(json!({"signature": "cut"})),
+                    native_start: None,
+                    metadata_key: Some("anthropic".to_string()),
+                    provider: Some("anthropic".to_string()),
+                    model: Some("claude-opus-5".to_string()),
+                },
+                metadata: None,
+            }),
+            user("next"),
+        ]);
+        assert_eq!(entries.len(), 2);
+        let messages = to_llm_messages(&entries);
+        assert_eq!(messages.len(), 2);
+        assert!(messages.iter().all(|message| message.reasoning.is_empty()));
     }
 
     #[test]

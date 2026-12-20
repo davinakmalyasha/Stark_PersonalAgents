@@ -5,7 +5,7 @@ use eventsource_stream::Eventsource;
 use futures_util::{Stream, StreamExt};
 use serde::ser::{SerializeStruct, Serializer};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use thiserror::Error;
 
 mod anthropic;
@@ -334,6 +334,24 @@ impl ProviderProtocol {
     }
 }
 
+/// Upstream `model.api.metadataKey`: OpenCode's hosted routes key native
+/// metadata by the API's provider dialect; every other provider uses its own
+/// provider id.
+pub fn metadata_key(protocol: ProviderProtocol, config: &ProviderConfig) -> String {
+    let mode = config.mode.as_str();
+    if mode.eq_ignore_ascii_case("opencode") || mode.eq_ignore_ascii_case("opencode-go") {
+        return match protocol {
+            ProviderProtocol::AnthropicMessages | ProviderProtocol::AnthropicCompatible => {
+                "anthropic".to_string()
+            }
+            ProviderProtocol::OpenAiResponses => "openai".to_string(),
+            ProviderProtocol::Gemini => "google".to_string(),
+            ProviderProtocol::OpenAiChat => mode.to_string(),
+        };
+    }
+    mode.to_string()
+}
+
 impl ProviderConfig {
     /// Legacy constructor: environment variables supply the **key only**.
     /// Provider/base/model come from `.deep_agents/config/providers.json`
@@ -477,6 +495,79 @@ pub struct TranscriptionOutput {
     pub words: Option<Vec<TranscriptionTiming>>,
 }
 
+/// One reasoning part of an assistant message.
+///
+/// `native` mirrors upstream `SessionMessage.AssistantReasoning.native`:
+/// flat provider-owned replay state (an Anthropic thinking `signature` /
+/// `redactedData`, or a Responses `itemId` / `reasoningEncryptedContent`).
+/// `provider` and `model` identify the route that produced it so replay
+/// follows upstream `canReplay` (same model and provider only).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ReasoningPart {
+    #[serde(default)]
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native: Option<Value>,
+    /// Native metadata attached when the reasoning part opened, kept so
+    /// durable event replay can reproduce `reasoning-start` metadata even
+    /// after `reasoning-end` merges additional state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_start: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Route metadata key that produced `native` (upstream `metadataKey`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata_key: Option<String>,
+}
+
+impl ReasoningPart {
+    pub fn new(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            native: None,
+            native_start: None,
+            provider: None,
+            model: None,
+            metadata_key: None,
+        }
+    }
+
+    pub fn with_native(mut self, native: Value) -> Self {
+        self.native = Some(native);
+        self
+    }
+
+    pub fn with_scope(
+        mut self,
+        provider: impl Into<String>,
+        model: impl Into<String>,
+        metadata_key: impl Into<String>,
+    ) -> Self {
+        self.provider = Some(provider.into());
+        self.model = Some(model.into());
+        self.metadata_key = Some(metadata_key.into());
+        self
+    }
+
+    pub fn can_replay(&self, config: &ProviderConfig, metadata_key: &str) -> bool {
+        if let (Some(provider), Some(model)) = (&self.provider, &self.model)
+            && (provider != &config.mode || model != &config.model)
+        {
+            return false;
+        }
+        self.metadata_key
+            .as_deref()
+            .is_none_or(|key| key == metadata_key)
+    }
+}
+
+/// Provider-keyed native metadata (upstream `NativeMetadata`). Stark's
+/// internal parts store the flat per-provider state because a replayable
+/// part is scoped to the current route by [`ReasoningPart::can_replay`].
+pub type NativeMetadata = Map<String, Value>;
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct ChatMessage {
     pub role: String,
@@ -489,11 +580,16 @@ pub struct ChatMessage {
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<ImagePart>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasoning: Vec<ReasoningPart>,
 }
 
 impl Serialize for ChatMessage {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut state = serializer.serialize_struct("ChatMessage", 5)?;
+        let has_reasoning =
+            self.role == "assistant" && self.reasoning.iter().any(|part| !part.text.is_empty());
+        let mut state =
+            serializer.serialize_struct("ChatMessage", if has_reasoning { 6 } else { 5 })?;
         state.serialize_field("role", &self.role)?;
         if self.images.is_empty() {
             if let Some(content) = &self.content {
@@ -501,6 +597,10 @@ impl Serialize for ChatMessage {
             } else if self.role == "assistant" && self.tool_calls.is_some() {
                 // OpenCode lowers a textless tool-call turn to `content: null`.
                 state.serialize_field("content", &Value::Null)?;
+            } else if has_reasoning {
+                // A reasoning-only replayed assistant message keeps an empty
+                // text content beside its reasoning field.
+                state.serialize_field("content", &json!(""))?;
             }
         } else {
             let mut parts = Vec::new();
@@ -534,6 +634,17 @@ impl Serialize for ChatMessage {
         if let Some(name) = &self.name {
             state.serialize_field("name", name)?;
         }
+        if has_reasoning {
+            // Upstream OpenAI Chat replays canonical reasoning as
+            // `reasoning_content` by default (configured/custom fields and
+            // structured reasoning details are not represented here yet).
+            let reasoning: String = self
+                .reasoning
+                .iter()
+                .map(|part| part.text.as_str())
+                .collect();
+            state.serialize_field("reasoning_content", &reasoning)?;
+        }
         state.end()
     }
 }
@@ -559,6 +670,7 @@ impl ChatMessage {
             tool_call_id: None,
             name: None,
             images: Vec::new(),
+            reasoning: Vec::new(),
         }
     }
 
@@ -570,6 +682,7 @@ impl ChatMessage {
             tool_call_id: Some(tool_call_id.into()),
             name: None,
             images: Vec::new(),
+            reasoning: Vec::new(),
         }
     }
 
@@ -581,6 +694,7 @@ impl ChatMessage {
             tool_call_id: None,
             name: None,
             images: Vec::new(),
+            reasoning: Vec::new(),
         }
     }
 
@@ -592,11 +706,17 @@ impl ChatMessage {
             tool_call_id: None,
             name: None,
             images,
+            reasoning: Vec::new(),
         }
+    }
+
+    pub fn with_reasoning(mut self, reasoning: Vec<ReasoningPart>) -> Self {
+        self.reasoning = reasoning;
+        self
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Usage {
     #[serde(default)]
     pub input_tokens: u64,
@@ -665,10 +785,23 @@ pub fn pricing_for(model: &str) -> ModelPricing {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ProviderEvent {
     Text(String),
     Reasoning(String),
+    /// Opens a reasoning part with optional flat provider-native metadata
+    /// (upstream `reasoning-start`, e.g. Anthropic signature/redactedData or
+    /// Responses item id + encrypted content).
+    ReasoningStart {
+        native: Option<Value>,
+    },
+    /// Closes the current reasoning part. `native` merges over the state
+    /// captured on start; `text` is the authoritative complete text when the
+    /// provider reports one on end (upstream `reasoning-end`).
+    ReasoningEnd {
+        native: Option<Value>,
+        text: Option<String>,
+    },
     ToolCall {
         index: usize,
         id: Option<String>,
@@ -2024,6 +2157,10 @@ impl Provider {
 
     pub fn protocol(&self) -> ProviderProtocol {
         self.protocol
+    }
+
+    pub fn metadata_key(&self) -> String {
+        metadata_key(self.protocol, &self.config)
     }
 
     /// OpenCode model capability: freeform tool formats (`text`, `lark`,
@@ -4155,6 +4292,23 @@ x"
             serde_json::to_value(&text).unwrap()["content"],
             json!("thinking")
         );
+    }
+
+    #[test]
+    fn reasoning_replays_as_openai_chat_reasoning_content() {
+        let message = ChatMessage::assistant("answer").with_reasoning(vec![
+            ReasoningPart::new("think "),
+            ReasoningPart::new("more"),
+        ]);
+        let value = serde_json::to_value(&message).unwrap();
+        assert_eq!(value["role"], json!("assistant"));
+        assert_eq!(value["content"], json!("answer"));
+        assert_eq!(value["reasoning_content"], json!("think more"));
+
+        let only = ChatMessage::assistant("").with_reasoning(vec![ReasoningPart::new("plan")]);
+        let value = serde_json::to_value(&only).unwrap();
+        assert_eq!(value["content"], json!(""));
+        assert_eq!(value["reasoning_content"], json!("plan"));
     }
 
     #[test]

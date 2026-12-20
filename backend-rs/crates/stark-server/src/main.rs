@@ -5202,16 +5202,20 @@ fn canonical_step_for_message(
                 ));
             }
             Some("reasoning") => {
-                events.push((
-                    "session.reasoning.started".into(),
-                    1,
-                    json!({"assistantMessageID": message_id, "ordinal": ordinal}),
-                ));
-                events.push((
-                    "session.reasoning.ended".into(),
-                    1,
-                    json!({"assistantMessageID": message_id, "ordinal": ordinal, "text": part["text"].as_str().unwrap_or_default()}),
-                ));
+                let mut started = json!({"assistantMessageID": message_id, "ordinal": ordinal});
+                let mut ended = json!({
+                    "assistantMessageID": message_id,
+                    "ordinal": ordinal,
+                    "text": part["text"].as_str().unwrap_or_default(),
+                });
+                if let Some(native_start) = part.get("nativeStart") {
+                    started["native"] = native_start.clone();
+                }
+                if let Some(native) = part.get("native") {
+                    ended["native"] = native.clone();
+                }
+                events.push(("session.reasoning.started".into(), 1, started));
+                events.push(("session.reasoning.ended".into(), 1, ended));
             }
             Some("tool") => tool_parts.push(part.clone()),
             _ => {}
@@ -5486,14 +5490,25 @@ fn canonical_line_events(
             Vec::new()
         }
         RolloutItem::ResponseItem {
-            payload: ResponseItemPayload::Reasoning { summary, .. },
+            payload:
+                ResponseItemPayload::Reasoning {
+                    summary,
+                    native,
+                    native_start,
+                    ..
+                },
             ..
         } => {
             let text: String = summary.iter().map(|entry| entry.text.as_str()).collect();
-            if !text.is_empty() {
-                state
-                    .pending_reasoning
-                    .push(json!({"type": "reasoning", "text": text}));
+            if !text.is_empty() || native.is_some() || native_start.is_some() {
+                let mut part = json!({"type": "reasoning", "text": text});
+                if let Some(native) = native {
+                    part["native"] = json!(native);
+                }
+                if let Some(native_start) = native_start {
+                    part["nativeStart"] = json!(native_start);
+                }
+                state.pending_reasoning.push(part);
             }
             Vec::new()
         }
@@ -8968,7 +8983,13 @@ fn map_rollout_messages_from_lines(
                 }
             }
             RolloutItem::ResponseItem {
-                payload: ResponseItemPayload::Reasoning { summary, .. },
+                payload:
+                    ResponseItemPayload::Reasoning {
+                        summary,
+                        native,
+                        native_start,
+                        ..
+                    },
                 ..
             } => {
                 let text = summary
@@ -8976,9 +8997,15 @@ fn map_rollout_messages_from_lines(
                     .map(|part| part.text.as_str())
                     .collect::<Vec<_>>()
                     .join("");
-                if !text.is_empty() {
-                    let part =
+                if !text.is_empty() || native.is_some() || native_start.is_some() {
+                    let mut part =
                         json!({"type": "reasoning", "text": text, "time": {"created": created}});
+                    if let Some(native) = native {
+                        part["native"] = json!(native);
+                    }
+                    if let Some(native_start) = native_start {
+                        part["nativeStart"] = json!(native_start);
+                    }
                     match last_assistant {
                         Some(idx) => {
                             if let Some(content) = messages[idx]["content"].as_array_mut() {
@@ -11015,6 +11042,11 @@ async fn session_import_handler(
                                             text: text_of(part),
                                         }],
                                         content: None,
+                                        native: part.get("native").cloned(),
+                                        native_start: None,
+                                        metadata_key: None,
+                                        provider: None,
+                                        model: None,
                                     },
                                     metadata: None,
                                 })
@@ -26787,6 +26819,102 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn canonical_log_preserves_reasoning_native_metadata() {
+        use stark_store::rollout::{ResponseItemPayload, RolloutItem, RolloutWriter};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut writer = RolloutWriter::open(
+            dir.path(),
+            "chat-reasoning-native",
+            "ws",
+            dir.path(),
+            "model",
+        )
+        .await
+        .unwrap();
+        writer
+            .append(RolloutItem::ResponseItem {
+                payload: ResponseItemPayload::Message {
+                    id: None,
+                    role: "user".to_string(),
+                    content: json!("think"),
+                    provider: None,
+                    model: None,
+                    stop_reason: None,
+                },
+                metadata: None,
+            })
+            .await
+            .unwrap();
+        writer
+            .append(RolloutItem::ResponseItem {
+                payload: ResponseItemPayload::Reasoning {
+                    id: None,
+                    summary: vec![stark_store::rollout::ReasoningSummary {
+                        text: "plan".to_string(),
+                    }],
+                    content: Some("plan".to_string()),
+                    native: Some(json!({
+                        "itemId": "rs_1",
+                        "reasoningEncryptedContent": "state",
+                    })),
+                    native_start: Some(json!({
+                        "itemId": "rs_1",
+                        "reasoningEncryptedContent": null,
+                    })),
+                    metadata_key: Some("openai".to_string()),
+                    provider: Some("openai".to_string()),
+                    model: Some("gpt-5".to_string()),
+                },
+                metadata: None,
+            })
+            .await
+            .unwrap();
+        writer
+            .append(RolloutItem::ResponseItem {
+                payload: ResponseItemPayload::Message {
+                    id: Some("msg_1".to_string()),
+                    role: "assistant".to_string(),
+                    content: json!("answer"),
+                    provider: Some("anthropic".to_string()),
+                    model: Some("claude-opus-5".to_string()),
+                    stop_reason: Some("end_turn".to_string()),
+                },
+                metadata: None,
+            })
+            .await
+            .unwrap();
+        let path = stark_store::rollout::find_rollout(dir.path(), "chat-reasoning-native").unwrap();
+        let lines = stark_store::rollout::read_rollout(&path);
+        let types = Some(Arc::new(
+            CANONICAL_DURABLE_TYPES
+                .iter()
+                .map(|kind| kind.to_string())
+                .collect::<HashSet<String>>(),
+        ));
+        let mut cursor = None;
+        let (values, _) =
+            canonical_log_values("chat-reasoning-native", &mut cursor, &lines, &types, None);
+        let started = values
+            .iter()
+            .find(|value| value["type"] == "session.reasoning.started")
+            .expect("reasoning.started");
+        let ended = values
+            .iter()
+            .find(|value| value["type"] == "session.reasoning.ended")
+            .expect("reasoning.ended");
+        assert_eq!(
+            started["data"]["native"],
+            json!({"itemId": "rs_1", "reasoningEncryptedContent": null})
+        );
+        assert_eq!(
+            ended["data"]["native"],
+            json!({"itemId": "rs_1", "reasoningEncryptedContent": "state"})
+        );
+        assert_eq!(ended["data"]["text"], json!("plan"));
+    }
+
+    #[tokio::test]
     async fn config_watcher_publishes_on_signature_change() {
         let dir = tempfile::tempdir().unwrap();
         let state = group_test_state(dir.path(), "http://127.0.0.1:1".to_string()).await;
@@ -31778,6 +31906,11 @@ mod history_projection_tests {
                         text: "plan the read".to_string(),
                     }],
                     content: Some("plan the read".to_string()),
+                    native: None,
+                    native_start: None,
+                    metadata_key: None,
+                    provider: None,
+                    model: None,
                 },
                 metadata: None,
             })

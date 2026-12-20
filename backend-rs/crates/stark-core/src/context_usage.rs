@@ -1632,6 +1632,7 @@ mod tests {
                 EntryKind::Assistant {
                     text: "hi".into(),
                     calls: Vec::new(),
+                    reasoning: Vec::new(),
                     tokens: Some(Tokens {
                         input: 90,
                         cache_read: 10,
@@ -1667,6 +1668,7 @@ mod tests {
                         is_error: false,
                         header: None,
                     }],
+                    reasoning: Vec::new(),
                     tokens: Some(Tokens {
                         input: 100,
                         cache_read: 10,

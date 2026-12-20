@@ -2814,6 +2814,7 @@ impl Provider {
                         session.and_then(|session| session.cache_ttl),
                     ),
                     affinity: session.map(|session| session.affinity),
+                    native: session.and_then(|session| session.native),
                 })?
             }
             ProviderProtocol::Gemini => gemini::build_body(&gemini::RequestBody {

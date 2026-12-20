@@ -4,10 +4,12 @@
 //! and the OpenAI-compatible surface in `openai-responses.ts` for Stark's
 //! message/tool contract, including stateless (`store: false`) encrypted
 //! reasoning replay (`include: ["reasoning.encrypted_content"]`), request-level
-//! prompt-cache TTL options (`prompt_cache_options` / `prompt_cache_retention`)
-//! and session-affinity `prompt_cache_key` routing. Hosted tools, namespaces,
-//! async tools, persistent reasoning and compaction checkpoints are not yet
-//! represented by Stark's `ChatMessage`; everything else follows upstream
+//! prompt-cache TTL options (`prompt_cache_options` / `prompt_cache_retention`),
+//! session-affinity `prompt_cache_key` routing and upstream native provider
+//! options (Open Responses generation options, reasoning mode/context,
+//! allowed tools, context management and persistent-reasoning body shape).
+//! Hosted tools, namespaces, async tools and compaction checkpoints are not
+//! yet represented by Stark's `ChatMessage`; everything else follows upstream
 //! lowering and stream event normalization.
 
 use std::collections::{HashMap, HashSet};
@@ -47,6 +49,8 @@ pub(crate) struct RequestBody<'a> {
     pub cache: CacheSetting,
     /// Session affinity used for the body-level `prompt_cache_key` routing hint.
     pub affinity: Option<&'a str>,
+    /// Resolved upstream model `native` provider options.
+    pub native: Option<&'a Value>,
 }
 
 /// Lower projected model-facing tools to OpenAI Responses tools. Calls the
@@ -149,6 +153,239 @@ fn lower_reasoning(
     Some(item)
 }
 
+fn invalid_request(message: impl Into<String>) -> ProviderError {
+    ProviderError::HttpStatus {
+        status: 400,
+        body: message.into(),
+        retry_after: None,
+    }
+}
+
+#[derive(Default)]
+struct ParsedNativeOptions {
+    store: Option<bool>,
+    metadata: Option<Value>,
+    safety_identifier: Option<String>,
+    stream_options: Option<Value>,
+    top_logprobs: Option<i64>,
+    reasoning_effort: Option<String>,
+    reasoning_summary: Option<String>,
+    reasoning_mode: Option<String>,
+    reasoning_context: Option<String>,
+    text_verbosity: Option<String>,
+    service_tier: Option<String>,
+    truncation: Option<String>,
+    allowed_tools: Option<Value>,
+    max_tool_calls: Option<i64>,
+    parallel_tool_calls: Option<bool>,
+    context_management: Option<Vec<Value>>,
+    persistent_deadline: Option<String>,
+    include_present: bool,
+    include: Option<Vec<Value>>,
+}
+
+fn parse_metadata_field(value: &Value) -> Option<Value> {
+    let object = value.as_object()?;
+    let mut metadata = Map::new();
+    for (key, value) in object {
+        metadata.insert(key.clone(), json!(value.as_str()?));
+    }
+    Some(Value::Object(metadata))
+}
+
+fn parse_stream_options_field(value: &Value) -> Option<Value> {
+    let object = value.as_object()?;
+    let include_obfuscation = match object.get("includeObfuscation") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(value)) => Some(*value),
+        Some(_) => return None,
+    };
+    include_obfuscation.map(|value| json!({"include_obfuscation": value}))
+}
+
+fn parse_allowed_tools_field(
+    value: &Value,
+    customs: &HashMap<String, FreeformCustom>,
+) -> Option<Value> {
+    let object = value.as_object()?;
+    let names = object.get("toolNames")?.as_array()?;
+    let names: Vec<&str> = names.iter().map(Value::as_str).collect::<Option<_>>()?;
+    if names.is_empty() {
+        return None;
+    }
+    let mode = match object.get("mode") {
+        None | Some(Value::Null) => "auto",
+        Some(Value::String(mode)) if matches!(mode.as_str(), "auto" | "none" | "required") => {
+            mode.as_str()
+        }
+        Some(_) => return None,
+    };
+    let tools: Vec<Value> = names
+        .into_iter()
+        .map(|name| {
+            json!({
+                "type": if customs.contains_key(name) { "custom" } else { "function" },
+                "name": name,
+            })
+        })
+        .collect();
+    Some(json!({
+        "type": "allowed_tools",
+        "mode": mode,
+        "tools": tools,
+    }))
+}
+
+fn parse_context_management_field(value: &Value) -> Result<Vec<Value>, ProviderError> {
+    let items = value
+        .as_array()
+        .ok_or_else(|| invalid_request("OpenAI Responses contextManagement must be an array"))?;
+    let mut output = Vec::with_capacity(items.len());
+    for item in items {
+        let object = item.as_object().ok_or_else(|| {
+            invalid_request("OpenAI Responses contextManagement entries must be objects")
+        })?;
+        if object.get("type").and_then(Value::as_str) != Some("compaction") {
+            return Err(invalid_request(
+                "OpenAI Responses contextManagement entries must have type compaction",
+            ));
+        }
+        let mut edit = Map::new();
+        edit.insert("type".to_string(), json!("compaction"));
+        match object.get("compactThreshold") {
+            None | Some(Value::Null) => {}
+            Some(value) => {
+                let threshold = value
+                    .as_i64()
+                    .filter(|threshold| *threshold > 0)
+                    .ok_or_else(|| {
+                        invalid_request(
+                            "OpenAI Responses contextManagement compactThreshold must be a positive integer",
+                        )
+                    })?;
+                edit.insert("compact_threshold".to_string(), json!(threshold));
+            }
+        }
+        output.push(Value::Object(edit));
+    }
+    Ok(output)
+}
+
+fn parse_persistent_reasoning(native: Option<&Value>) -> Result<Option<String>, ProviderError> {
+    let Some(experimental) = native.and_then(|native| native.get("experimental")) else {
+        return Ok(None);
+    };
+    if experimental.is_null() {
+        return Ok(None);
+    }
+    let object = experimental
+        .as_object()
+        .ok_or_else(|| invalid_request("OpenAI Responses experimental options are invalid"))?;
+    let Some(persistent) = object.get("persistentReasoning") else {
+        return Ok(None);
+    };
+    if persistent.is_null() {
+        return Ok(None);
+    }
+    let persistent = persistent.as_object().ok_or_else(|| {
+        invalid_request("OpenAI Responses experimental.persistentReasoning is invalid")
+    })?;
+    let deadline = persistent
+        .get("deadline")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            invalid_request("OpenAI Responses experimental.persistentReasoning.deadline is invalid")
+        })?;
+    Ok(Some(deadline.to_string()))
+}
+
+fn parse_native_options(
+    native: Option<&Value>,
+    customs: &HashMap<String, FreeformCustom>,
+) -> Result<ParsedNativeOptions, ProviderError> {
+    let mut parsed = ParsedNativeOptions {
+        persistent_deadline: parse_persistent_reasoning(native)?,
+        ..ParsedNativeOptions::default()
+    };
+    let Some(object) = native.and_then(Value::as_object) else {
+        return Ok(parsed);
+    };
+    if let Some(value) = object.get("store") {
+        parsed.store = value.as_bool();
+    }
+    if let Some(value) = object.get("metadata") {
+        parsed.metadata = parse_metadata_field(value);
+    }
+    if let Some(value) = object.get("safetyIdentifier") {
+        parsed.safety_identifier = value
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+    }
+    if let Some(value) = object.get("streamOptions") {
+        parsed.stream_options = parse_stream_options_field(value);
+    }
+    if let Some(value) = object.get("topLogprobs") {
+        parsed.top_logprobs = value.as_i64().filter(|value| (0..=20).contains(value));
+    }
+    if let Some(value) = object.get("reasoningEffort") {
+        parsed.reasoning_effort = value
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+    }
+    if let Some(Value::String(value)) = object.get("reasoningSummary")
+        && matches!(value.as_str(), "auto" | "concise" | "detailed")
+    {
+        parsed.reasoning_summary = Some(value.clone());
+    }
+    if let Some(Value::String(value)) = object.get("reasoningMode") {
+        parsed.reasoning_mode = Some(value.clone());
+    }
+    if let Some(Value::String(value)) = object.get("reasoningContext") {
+        parsed.reasoning_context = Some(value.clone());
+    }
+    if let Some(value) = object.get("textVerbosity") {
+        parsed.text_verbosity = value
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+    }
+    if let Some(value) = object.get("serviceTier") {
+        parsed.service_tier = value
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+    }
+    if let Some(Value::String(value)) = object.get("truncation")
+        && matches!(value.as_str(), "auto" | "disabled")
+    {
+        parsed.truncation = Some(value.clone());
+    }
+    if let Some(value) = object.get("allowedTools") {
+        parsed.allowed_tools = parse_allowed_tools_field(value, customs);
+    }
+    if let Some(value) = object.get("maxToolCalls") {
+        parsed.max_tool_calls = value.as_i64();
+    }
+    if let Some(value) = object.get("parallelToolCalls") {
+        parsed.parallel_tool_calls = value.as_bool();
+    }
+    if let Some(value) = object.get("contextManagement") {
+        parsed.context_management = Some(parse_context_management_field(value)?);
+    }
+    if let Some(value) = object.get("include") {
+        parsed.include_present = true;
+        if let Some(items) = value.as_array()
+            && items.iter().all(Value::is_string)
+            && !items.is_empty()
+        {
+            parsed.include = Some(items.clone());
+        }
+    }
+    Ok(parsed)
+}
+
 pub(crate) fn build_body(input: &RequestBody<'_>) -> Result<Value, ProviderError> {
     let policy = crate::cache::validate(&input.cache, "OpenAI Responses").map_err(|message| {
         ProviderError::HttpStatus {
@@ -157,6 +394,12 @@ pub(crate) fn build_body(input: &RequestBody<'_>) -> Result<Value, ProviderError
             retry_after: None,
         }
     })?;
+    let options = parse_native_options(input.native, input.customs)?;
+    if options.persistent_deadline.is_some() && options.truncation.as_deref() == Some("auto") {
+        return Err(invalid_request(
+            "OpenAI persistent reasoning requires truncation: \"disabled\"",
+        ));
+    }
     let mut items: Vec<Value> = Vec::new();
     let mut custom_calls: HashMap<String, bool> = HashMap::new();
     for (index, message) in input.messages.iter().enumerate() {
@@ -287,20 +530,94 @@ pub(crate) fn build_body(input: &RequestBody<'_>) -> Result<Value, ProviderError
     let mut body = Map::new();
     body.insert("model".to_string(), json!(input.config.model));
     body.insert("input".to_string(), Value::Array(items));
-    body.insert("store".to_string(), json!(false));
-    body.insert(
-        "include".to_string(),
-        json!(["reasoning.encrypted_content"]),
-    );
+    body.insert("store".to_string(), json!(options.store.unwrap_or(false)));
+    if options.include_present {
+        if let Some(include) = &options.include {
+            body.insert("include".to_string(), Value::Array(include.clone()));
+        }
+    } else {
+        body.insert(
+            "include".to_string(),
+            json!(["reasoning.encrypted_content"]),
+        );
+    }
     body.insert("stream".to_string(), json!(true));
     if let Some(max_tokens) = input.max_output_tokens {
         body.insert("max_output_tokens".to_string(), json!(max_tokens));
     }
     body.insert("temperature".to_string(), json!(input.temperature));
-    if let Some(effort) = input.effort.and_then(normalize_reasoning_effort) {
-        body.insert("reasoning".to_string(), json!({"effort": effort}));
+    if let Some(metadata) = options.metadata {
+        body.insert("metadata".to_string(), metadata);
     }
-    if let Some(verbosity) = input.verbosity {
+    if let Some(safety_identifier) = options.safety_identifier {
+        body.insert("safety_identifier".to_string(), json!(safety_identifier));
+    }
+    if let Some(stream_options) = options.stream_options {
+        body.insert("stream_options".to_string(), stream_options);
+    }
+    if let Some(top_logprobs) = options.top_logprobs {
+        body.insert("top_logprobs".to_string(), json!(top_logprobs));
+    }
+    if let Some(truncation) = options.truncation.clone() {
+        body.insert("truncation".to_string(), json!(truncation));
+    }
+    if let Some(service_tier) = options.service_tier.clone() {
+        body.insert("service_tier".to_string(), json!(service_tier));
+    }
+    if let Some(max_tool_calls) = options.max_tool_calls {
+        body.insert("max_tool_calls".to_string(), json!(max_tool_calls));
+    }
+    if let Some(parallel_tool_calls) = options.parallel_tool_calls {
+        body.insert(
+            "parallel_tool_calls".to_string(),
+            json!(parallel_tool_calls),
+        );
+    }
+    if let Some(context_management) = options.context_management.clone() {
+        body.insert(
+            "context_management".to_string(),
+            Value::Array(context_management),
+        );
+    }
+    let persistent = options.persistent_deadline.as_deref();
+    let effort = if persistent.is_some() {
+        None
+    } else {
+        options.reasoning_effort.clone().or_else(|| {
+            input
+                .effort
+                .and_then(normalize_reasoning_effort)
+                .map(str::to_string)
+        })
+    };
+    let mut reasoning = Map::new();
+    if let Some(effort) = effort {
+        reasoning.insert("effort".to_string(), json!(effort));
+    }
+    if let Some(summary) = options.reasoning_summary.clone() {
+        reasoning.insert("summary".to_string(), json!(summary));
+    }
+    if let Some(mode) = options.reasoning_mode.clone() {
+        reasoning.insert("mode".to_string(), json!(mode));
+    }
+    if let Some(context) = options.reasoning_context.clone() {
+        reasoning.insert("context".to_string(), json!(context));
+    }
+    if let Some(deadline) = persistent {
+        reasoning.insert(
+            "experimental".to_string(),
+            json!({"persistent": {"deadline": deadline}}),
+        );
+    }
+    if !reasoning.is_empty() {
+        body.insert("reasoning".to_string(), Value::Object(reasoning));
+    }
+    if let Some(verbosity) = options
+        .text_verbosity
+        .clone()
+        .or_else(|| input.verbosity.map(str::to_string))
+        .filter(|verbosity| !verbosity.is_empty())
+    {
         body.insert("text".to_string(), json!({"verbosity": verbosity}));
     }
     if !matches!(input.cache, CacheSetting::None)
@@ -316,8 +633,17 @@ pub(crate) fn build_body(input: &RequestBody<'_>) -> Result<Value, ProviderError
             body.insert("prompt_cache_options".to_string(), json!({"ttl": ttl}));
         }
     }
-    if !input.tools.is_empty() {
-        body.insert("tools".to_string(), Value::Array(input.tools.to_vec()));
+    if !input.tools.is_empty() || persistent.is_some() {
+        let mut tools = input.tools.to_vec();
+        if persistent.is_some() {
+            tools.push(json!({"type": "clock"}));
+        }
+        body.insert("tools".to_string(), Value::Array(tools));
+    }
+    if !input.tools.is_empty()
+        && let Some(allowed_tools) = options.allowed_tools
+    {
+        body.insert("tool_choice".to_string(), allowed_tools);
     }
     Ok(Value::Object(body))
 }
@@ -1292,6 +1618,7 @@ mod tests {
             max_output_tokens: Some(1024),
             cache: CacheSetting::None,
             affinity: None,
+            native: None,
         })
         .unwrap();
         assert_eq!(
@@ -1357,6 +1684,7 @@ mod tests {
             max_output_tokens: None,
             cache: CacheSetting::None,
             affinity: None,
+            native: None,
         })
         .unwrap();
         assert_eq!(
@@ -1411,6 +1739,7 @@ mod tests {
             max_output_tokens: None,
             cache: CacheSetting::None,
             affinity: None,
+            native: None,
         })
         .unwrap();
         assert_eq!(
@@ -1577,13 +1906,14 @@ mod tests {
         .unwrap()
         .with_protocol(ProviderProtocol::OpenAiResponses);
         let tools = vec![read_tool()];
+        let native = json!({"serviceTier": "priority"});
         let session = ProviderSession {
             session_id: "session-1",
             affinity: "affinity-1",
             reasoning_effort: Some("high"),
             max_tokens: None,
             text_verbosity: Some("low"),
-            native: None,
+            native: Some(&native),
             cache_ttl: None,
         };
         let mut stream = provider
@@ -1620,6 +1950,7 @@ mod tests {
         assert_eq!(body["reasoning"], json!({"effort": "high"}));
         assert_eq!(body["text"], json!({"verbosity": "low"}));
         assert_eq!(body["prompt_cache_key"], json!("affinity-1"));
+        assert_eq!(body["service_tier"], json!("priority"));
         assert!(body.get("prompt_cache_options").is_none());
         assert!(body.get("prompt_cache_retention").is_none());
         assert!(body.get("max_output_tokens").is_none());
@@ -1780,6 +2111,7 @@ mod tests {
             max_output_tokens: None,
             cache: CacheSetting::None,
             affinity: None,
+            native: None,
         })
         .unwrap();
         assert_eq!(
@@ -1889,6 +2221,7 @@ mod tests {
             max_output_tokens: None,
             cache,
             affinity,
+            native: None,
         })
     }
 
@@ -1933,5 +2266,238 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("cache.ttl"), "{error}");
+    }
+
+    fn native_body(
+        native: Option<&Value>,
+        effort: Option<&str>,
+        verbosity: Option<&str>,
+    ) -> Result<Value, ProviderError> {
+        let config = test_config("openai", "gpt-5.6");
+        let specs = vec![
+            read_tool(),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "grep",
+                    "description": "Search files",
+                    "parameters": {"type": "object"},
+                },
+            }),
+        ];
+        let (tools, customs) = lower_tools(&specs, &[]);
+        build_body(&RequestBody {
+            config: &config,
+            messages: &[ChatMessage::user("think")],
+            tools: &tools,
+            customs: &customs,
+            temperature: 0.0,
+            effort,
+            verbosity,
+            max_output_tokens: None,
+            cache: CacheSetting::Auto,
+            affinity: Some("session_123"),
+            native,
+        })
+    }
+
+    #[test]
+    fn maps_openai_provider_options_to_responses_options() {
+        let native = json!({
+            "reasoningEffort": "high",
+            "reasoningSummary": "auto",
+            "include": ["reasoning.encrypted_content"],
+            "metadata": {"environment": "test", "tenant": "acme"},
+            "safetyIdentifier": "user_123",
+            "streamOptions": {"includeObfuscation": false},
+            "topLogprobs": 5,
+            "truncation": "disabled",
+            "serviceTier": "priority",
+            "allowedTools": {"toolNames": ["read", "grep"], "mode": "required"},
+            "maxToolCalls": 4,
+            "parallelToolCalls": false
+        });
+        let body = native_body(Some(&native), None, None).unwrap();
+        assert_eq!(body["store"], json!(false));
+        assert_eq!(body["prompt_cache_key"], json!("session_123"));
+        assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
+        assert_eq!(
+            body["reasoning"],
+            json!({"effort": "high", "summary": "auto"})
+        );
+        assert!(body.get("text").is_none());
+        assert_eq!(
+            body["metadata"],
+            json!({"environment": "test", "tenant": "acme"})
+        );
+        assert_eq!(body["safety_identifier"], json!("user_123"));
+        assert_eq!(
+            body["stream_options"],
+            json!({"include_obfuscation": false})
+        );
+        assert_eq!(body["top_logprobs"], json!(5));
+        assert_eq!(body["truncation"], json!("disabled"));
+        assert_eq!(body["service_tier"], json!("priority"));
+        assert_eq!(
+            body["tool_choice"],
+            json!({
+                "type": "allowed_tools",
+                "mode": "required",
+                "tools": [
+                    {"type": "function", "name": "read"},
+                    {"type": "function", "name": "grep"},
+                ],
+            })
+        );
+        assert_eq!(body["max_tool_calls"], json!(4));
+        assert_eq!(body["parallel_tool_calls"], json!(false));
+    }
+
+    #[test]
+    fn drops_malformed_native_options_individually() {
+        let native = json!({
+            "topLogprobs": 25,
+            "metadata": {"tenant": 7},
+            "reasoningEffort": "high",
+            "serviceTier": "priority",
+            "maxToolCalls": 4,
+            "streamOptions": {"includeObfuscation": "yes"},
+            "truncation": "sometimes",
+            "allowedTools": {"toolNames": "read"},
+            "parallelToolCalls": "yes",
+            "reasoningSummary": "detailed-ish"
+        });
+        let body = native_body(Some(&native), None, None).unwrap();
+        assert!(body.get("top_logprobs").is_none());
+        assert!(body.get("metadata").is_none());
+        assert_eq!(body["reasoning"], json!({"effort": "high"}));
+        assert_eq!(body["service_tier"], json!("priority"));
+        assert_eq!(body["max_tool_calls"], json!(4));
+        assert!(body.get("stream_options").is_none());
+        assert!(body.get("truncation").is_none());
+        assert!(body.get("tool_choice").is_none());
+        assert!(body.get("parallel_tool_calls").is_none());
+    }
+
+    #[test]
+    fn passes_through_custom_reasoning_effort_verbosity_tier_and_mode() {
+        let native = json!({
+            "reasoningEffort": "experimental",
+            "reasoningMode": "pro",
+            "reasoningContext": "current_turn",
+            "textVerbosity": "verbose",
+            "serviceTier": "future-tier",
+            "store": true
+        });
+        let body = native_body(Some(&native), Some("low"), Some("medium")).unwrap();
+        assert_eq!(
+            body["reasoning"],
+            json!({
+                "effort": "experimental",
+                "mode": "pro",
+                "context": "current_turn",
+            })
+        );
+        assert_eq!(body["text"], json!({"verbosity": "verbose"}));
+        assert_eq!(body["service_tier"], json!("future-tier"));
+        assert_eq!(body["store"], json!(true));
+        assert!(body.get("reasoningMode").is_none());
+        assert!(body.get("reasoningContext").is_none());
+
+        let fallback = native_body(None, Some("high"), Some("low")).unwrap();
+        assert_eq!(fallback["reasoning"], json!({"effort": "high"}));
+        assert_eq!(fallback["text"], json!({"verbosity": "low"}));
+        assert_eq!(fallback["store"], json!(false));
+    }
+
+    #[test]
+    fn include_defaults_empty_override_and_custom_includables() {
+        let default = native_body(None, None, None).unwrap();
+        assert_eq!(default["include"], json!(["reasoning.encrypted_content"]));
+
+        let empty = native_body(Some(&json!({"include": []})), None, None).unwrap();
+        assert!(empty.get("include").is_none());
+
+        let custom = native_body(
+            Some(&json!({"include": [
+                "code_interpreter_call.outputs",
+                "bogus.thing"
+            ]})),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            custom["include"],
+            json!(["code_interpreter_call.outputs", "bogus.thing"])
+        );
+    }
+
+    #[test]
+    fn lowers_context_management_and_rejects_malformed_entries() {
+        let native = json!({
+            "contextManagement": [
+                {"type": "compaction", "compactThreshold": 100000},
+                {"type": "compaction"}
+            ]
+        });
+        let body = native_body(Some(&native), None, None).unwrap();
+        assert_eq!(
+            body["context_management"],
+            json!([
+                {"type": "compaction", "compact_threshold": 100000},
+                {"type": "compaction"}
+            ])
+        );
+
+        let error = native_body(
+            Some(&json!({"contextManagement": [{"type": "compaction", "compactThreshold": 0}]})),
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("compactThreshold"), "{error}");
+        let error =
+            native_body(Some(&json!({"contextManagement": "bad"})), None, None).unwrap_err();
+        assert!(error.to_string().contains("contextManagement"), "{error}");
+    }
+
+    #[test]
+    fn persistent_reasoning_omits_effort_and_adds_clock_tool() {
+        let native = json!({
+            "reasoningEffort": "high",
+            "reasoningSummary": "auto",
+            "truncation": "disabled",
+            "experimental": {"persistentReasoning": {"deadline": "24h"}}
+        });
+        let body = native_body(Some(&native), Some("low"), None).unwrap();
+        assert_eq!(
+            body["reasoning"],
+            json!({
+                "summary": "auto",
+                "experimental": {"persistent": {"deadline": "24h"}},
+            })
+        );
+        assert!(body.get("experimental").is_none());
+        assert_eq!(body["truncation"], json!("disabled"));
+        let tools = body["tools"].as_array().unwrap();
+        assert_eq!(tools.last().unwrap(), &json!({"type": "clock"}));
+        assert_eq!(tools.len(), 3);
+
+        let error = native_body(
+            Some(&json!({
+                "truncation": "auto",
+                "experimental": {"persistentReasoning": {"deadline": "24h"}}
+            })),
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("persistent reasoning requires truncation: \"disabled\""),
+            "{error}"
+        );
     }
 }

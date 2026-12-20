@@ -47,7 +47,8 @@ fn default_kind() -> String {
 /// Provider API kinds understood by the runtime. `openai-compatible` is the
 /// legacy OpenAI Chat Completions surface; `anthropic` is the native Anthropic
 /// Messages transport and `anthropic-compatible`/`anthropic-messages` are the
-/// plain HTTP+SSE Messages surface for compatible hosts.
+/// plain HTTP+SSE Messages surface for compatible hosts; `openai-responses`
+/// (or `responses`) selects the OpenAI Responses API.
 pub const PROVIDER_KINDS: &[&str] = &[
     "openai-compatible",
     "openai-chat",
@@ -56,6 +57,9 @@ pub const PROVIDER_KINDS: &[&str] = &[
     "anthropic-compatible",
     "anthropic-messages",
     "messages",
+    "openai-responses",
+    "responses",
+    "open-responses",
 ];
 
 pub fn provider_kind_supported(kind: &str) -> bool {

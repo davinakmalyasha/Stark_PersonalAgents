@@ -222,7 +222,7 @@ Delivered/cancelled rows are pruned after 30 days; the message is the record.
 | `stark-server` | Axum routes, SSE, pairing, composition root |
 | `stark-orchestration` | Admission, live-run registry, terminal supervisor, durable command ledger |
 | `stark-core` | Agent loop, delegation, compaction, rollout traces, workspaces |
-| `stark-providers` | OpenAI Chat + Anthropic Messages protocols, streaming, retries, tool-call deltas |
+| `stark-providers` | OpenAI Chat, OpenAI Responses and Anthropic Messages protocols, streaming, retries, tool-call deltas |
 | `stark-tools` | Tool dispatch, inventory, skills, MCP, search, browser, retention |
 | `stark-store` | SQLite, JSONL sessions, rollout logs, snapshots, backups |
 | `stark-policy` | Approval policy and command rules |
@@ -245,12 +245,18 @@ A provider entry's `kind` selects its wire protocol: `openai-compatible`
 `anthropic` speaks the native Anthropic Messages transport (`x-api-key`,
 `anthropic-version`, `?beta=true` + interleaved-thinking beta); and
 `anthropic-compatible`, `anthropic-messages`, or `messages` speak plain
-HTTP+SSE Anthropic Messages. Anthropic lowering follows upstream request
+HTTP+SSE Anthropic Messages; `openai-responses` (or `responses`) speaks the
+OpenAI Responses API at `/responses`. Anthropic lowering follows upstream request
 shapes (system blocks, tool_use/tool_result lowering, media blocks, and
 Claude 5+ effort `output_config`; default `max_tokens` 32000), and
 its stream parser maps text/thinking/tool deltas, merged usage, error frames,
-and stop reasons into Stark's canonical provider events. Unknown kinds are
-reported as config issues and fall back to OpenAI Chat.
+and stop reasons into Stark's canonical provider events. Responses lowering
+uses developer messages for system text, assistant/function_call/custom_tool_call
+items and function_call_output/custom_tool_call_output results, `strict:false`
+function tools, shared freeform/custom tool parsing, effort/verbosity options,
+and maps `response.*` item and tool-argument deltas, merged usage, errors and
+completed/incomplete stop reasons into the same canonical events. Unknown kinds
+are reported as config issues and fall back to OpenAI Chat.
 
 The desktop provider panel manages those saved keys through local-only
 `/api/provider/keys*` routes and reads OpenCode Go allowance from the official

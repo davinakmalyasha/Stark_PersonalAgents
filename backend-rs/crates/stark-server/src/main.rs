@@ -15189,12 +15189,12 @@ async fn verify_provider_key(
         })?;
     let protocol = ProviderProtocol::from_kind(kind).unwrap_or(ProviderProtocol::OpenAiChat);
     let mut request = client.get(url);
-    request = if protocol == ProviderProtocol::OpenAiChat {
-        request.bearer_auth(api_key)
-    } else {
+    request = if protocol.is_anthropic() {
         request
             .header("x-api-key", api_key)
             .header("anthropic-version", "2023-06-01")
+    } else {
+        request.bearer_auth(api_key)
     };
     let response = request.send().await.map_err(|error| {
         (
@@ -21386,6 +21386,14 @@ mod tests {
         assert_eq!(
             providers["opencode"].protocol(),
             ProviderProtocol::AnthropicMessages
+        );
+        value["providers"]["opencode"]["kind"] = json!("openai-responses");
+        std::fs::write(&path, serde_json::to_string_pretty(&value).unwrap()).unwrap();
+        config.reload();
+        let providers = build_provider_map(&config);
+        assert_eq!(
+            providers["opencode"].protocol(),
+            ProviderProtocol::OpenAiResponses
         );
     }
 

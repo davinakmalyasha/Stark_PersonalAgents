@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use thiserror::Error;
 
 mod anthropic;
+mod responses;
 
 #[derive(Debug, Clone)]
 pub struct ProviderConfig {
@@ -262,6 +263,8 @@ pub enum ProviderProtocol {
     AnthropicMessages,
     /// Anthropic Messages over plain HTTP+SSE for compatible hosts.
     AnthropicCompatible,
+    /// OpenAI Responses (`/responses`) streaming protocol.
+    OpenAiResponses,
 }
 
 impl ProviderProtocol {
@@ -272,6 +275,7 @@ impl ProviderProtocol {
             "anthropic-compatible" | "anthropic-messages" | "messages" => {
                 Some(Self::AnthropicCompatible)
             }
+            "openai-responses" | "responses" | "open-responses" => Some(Self::OpenAiResponses),
             _ => None,
         }
     }
@@ -281,6 +285,7 @@ impl ProviderProtocol {
             Self::OpenAiChat => "openai-compatible",
             Self::AnthropicMessages => "anthropic",
             Self::AnthropicCompatible => "anthropic-compatible",
+            Self::OpenAiResponses => "openai-responses",
         }
     }
 
@@ -294,6 +299,7 @@ impl ProviderProtocol {
             Self::OpenAiChat => config.endpoint(),
             Self::AnthropicMessages => anthropic::endpoint(config, true),
             Self::AnthropicCompatible => anthropic::endpoint(config, false),
+            Self::OpenAiResponses => responses::endpoint(config),
         }
     }
 
@@ -308,6 +314,7 @@ impl ProviderProtocol {
             Self::AnthropicMessages | Self::AnthropicCompatible => {
                 anthropic::headers(config, body, self == Self::AnthropicMessages, session)
             }
+            Self::OpenAiResponses => session_headers(config, session),
         }
     }
 }
@@ -1930,12 +1937,12 @@ impl Provider {
             .client
             .get(url)
             .timeout(std::time::Duration::from_secs(15));
-        request = if self.protocol == ProviderProtocol::OpenAiChat {
-            request.bearer_auth(&self.config.api_key)
-        } else {
+        request = if self.protocol.is_anthropic() {
             request
                 .header("x-api-key", &self.config.api_key)
                 .header("anthropic-version", anthropic::VERSION)
+        } else {
+            request.bearer_auth(&self.config.api_key)
         };
         let response = request.send().await?;
         if !response.status().is_success() {
@@ -2459,71 +2466,90 @@ impl Provider {
         // GPT-5+ patch/visibility policy. Internal dispatch keys are restored
         // when the call comes back.
         let projected = stark_contract::model_tool::project_specs(tools, &config.model);
+        let formats: &[String] = if config.model.eq_ignore_ascii_case(&self.config.model) {
+            &self.freeform
+        } else {
+            &[]
+        };
         let mut freeform = false;
         let mut customs = std::collections::HashMap::new();
-        let mut body = if protocol.is_anthropic() {
-            let input = anthropic::RequestBody {
-                config,
-                messages,
-                tools: &projected,
-                temperature,
-                effort: session.and_then(|session| session.reasoning_effort),
-                max_tokens: max_output.unwrap_or(anthropic::DEFAULT_MAX_TOKENS),
-            };
-            let body = anthropic::build_body(&input)?;
-            if input.max_tokens > max_output.unwrap_or(0) {
-                max_output = Some(input.max_tokens);
-            }
-            body
-        } else {
-            let formats: &[String] = if config.model.eq_ignore_ascii_case(&self.config.model) {
-                &self.freeform
-            } else {
-                &[]
-            };
-            let (outgoing_tools, converted_customs) = freeform_tools(&projected, formats);
-            customs = converted_customs;
-            freeform = !customs.is_empty();
-            let mut outgoing_messages = if freeform {
-                freeform_messages(messages, &customs)
-            } else {
-                let mut value =
-                    serde_json::to_value(messages).unwrap_or_else(|_| Value::Array(Vec::new()));
-                freeform_strip_headers(&mut value);
-                value
-            };
-            normalize_function_arguments(&mut outgoing_messages);
-            lower_system_updates(&mut outgoing_messages);
-            let mut body = json!({
-                "model": config.model,
-                "messages": outgoing_messages,
-                "stream": true,
-                "temperature": temperature,
-                "stream_options": {"include_usage": true},
-            });
-            if let Some(cap) = max_output {
-                body["max_tokens"] = json!(cap);
-            }
-            if let Some(effort) = session
-                .and_then(|session| session.reasoning_effort)
-                .and_then(normalize_reasoning_effort)
-            {
-                if config.mode == "openrouter" {
-                    body["reasoning"] = json!({ "effort": effort });
-                } else {
-                    body["reasoning_effort"] = json!(effort);
+        let mut body = match protocol {
+            ProviderProtocol::AnthropicMessages | ProviderProtocol::AnthropicCompatible => {
+                let input = anthropic::RequestBody {
+                    config,
+                    messages,
+                    tools: &projected,
+                    temperature,
+                    effort: session.and_then(|session| session.reasoning_effort),
+                    max_tokens: max_output.unwrap_or(anthropic::DEFAULT_MAX_TOKENS),
+                };
+                let body = anthropic::build_body(&input)?;
+                if input.max_tokens > max_output.unwrap_or(0) {
+                    max_output = Some(input.max_tokens);
                 }
+                body
             }
-            if let Some(verbosity) = session.and_then(|session| session.text_verbosity) {
-                body["verbosity"] = json!(verbosity);
+            ProviderProtocol::OpenAiResponses => {
+                let (lowered_tools, converted_customs) =
+                    responses::lower_tools(&projected, formats);
+                customs = converted_customs;
+                freeform = !customs.is_empty();
+                responses::build_body(&responses::RequestBody {
+                    config,
+                    messages,
+                    tools: &lowered_tools,
+                    customs: &customs,
+                    temperature,
+                    effort: session.and_then(|session| session.reasoning_effort),
+                    verbosity: session.and_then(|session| session.text_verbosity),
+                    max_output_tokens: max_output,
+                })?
             }
-            if !outgoing_tools.is_empty() {
-                // OpenCode omits `tool_choice` unless the caller selected one
-                // (its step-limit "none" is the only such case). The provider
-                // default is already `auto`.
-                body["tools"] = Value::Array(outgoing_tools);
+            ProviderProtocol::OpenAiChat => {
+                let (outgoing_tools, converted_customs) = freeform_tools(&projected, formats);
+                customs = converted_customs;
+                freeform = !customs.is_empty();
+                let mut outgoing_messages = if freeform {
+                    freeform_messages(messages, &customs)
+                } else {
+                    let mut value =
+                        serde_json::to_value(messages).unwrap_or_else(|_| Value::Array(Vec::new()));
+                    freeform_strip_headers(&mut value);
+                    value
+                };
+                normalize_function_arguments(&mut outgoing_messages);
+                lower_system_updates(&mut outgoing_messages);
+                let mut body = json!({
+                    "model": config.model,
+                    "messages": outgoing_messages,
+                    "stream": true,
+                    "temperature": temperature,
+                    "stream_options": {"include_usage": true},
+                });
+                if let Some(cap) = max_output {
+                    body["max_tokens"] = json!(cap);
+                }
+                if let Some(effort) = session
+                    .and_then(|session| session.reasoning_effort)
+                    .and_then(normalize_reasoning_effort)
+                {
+                    if config.mode == "openrouter" {
+                        body["reasoning"] = json!({ "effort": effort });
+                    } else {
+                        body["reasoning_effort"] = json!(effort);
+                    }
+                }
+                if let Some(verbosity) = session.and_then(|session| session.text_verbosity) {
+                    body["verbosity"] = json!(verbosity);
+                }
+                if !outgoing_tools.is_empty() {
+                    // OpenCode omits `tool_choice` unless the caller selected one
+                    // (its step-limit "none" is the only such case). The provider
+                    // default is already `auto`.
+                    body["tools"] = Value::Array(outgoing_tools);
+                }
+                body
             }
-            body
         };
 
         let headers = protocol.headers(config, &body, session);
@@ -2531,10 +2557,10 @@ impl Provider {
         let max_attempts = request_max_retries();
         let mut attempt = 0u64;
         let response = loop {
-            let mut request = if protocol == ProviderProtocol::OpenAiChat {
-                self.client.post(&endpoint).bearer_auth(&config.api_key)
-            } else {
+            let mut request = if protocol.is_anthropic() {
                 self.client.post(&endpoint)
+            } else {
+                self.client.post(&endpoint).bearer_auth(&config.api_key)
             };
             for (name, value) in &headers {
                 request = request.header(*name, value);
@@ -2606,7 +2632,11 @@ impl Provider {
                     if attempt < 2 && retry_cap < current {
                         attempt += 1;
                         max_output = Some(retry_cap);
-                        body["max_tokens"] = json!(retry_cap);
+                        if protocol == ProviderProtocol::OpenAiResponses {
+                            body["max_output_tokens"] = json!(retry_cap);
+                        } else {
+                            body["max_tokens"] = json!(retry_cap);
+                        }
                         continue;
                     }
                 }
@@ -2629,6 +2659,7 @@ impl Provider {
             let mut events = Box::pin(events);
             let mut saw_done = false;
             let mut anthropic_parser = anthropic::AnthropicStreamParser::default();
+            let mut responses_parser = responses::ResponsesStreamParser::default();
             loop {
                 // A stalled connection must surface as an error, not a hang.
                 let next = match tokio::time::timeout(idle, events.next()).await
@@ -2649,11 +2680,20 @@ impl Provider {
                 {
                     continue;
                 }
-                let parsed = match if protocol.is_anthropic() {
-                    anthropic_parser.parse_event(&next.data)
-                } else {
-                    parse_sse_data(&next.data)
-                } {
+                if protocol == ProviderProtocol::OpenAiResponses
+                    && !responses::accepts_sse_frame(&next.event, &next.data)
+                {
+                    continue;
+                }
+                let parsed = match protocol {
+                    ProviderProtocol::AnthropicMessages
+                    | ProviderProtocol::AnthropicCompatible => {
+                        anthropic_parser.parse_event(&next.data)
+                    }
+                    ProviderProtocol::OpenAiResponses => responses_parser.parse_event(&next.data),
+                    ProviderProtocol::OpenAiChat => parse_sse_data(&next.data),
+                };
+                let parsed = match parsed {
                     Ok(parsed) => parsed,
                     Err(_) if saw_done => break,
                     Err(error) => Err(error)?,
@@ -2669,10 +2709,17 @@ impl Provider {
                 // Codex's `CodexErrorDetails::Stream`: a stream that ends
                 // before the response is complete is transient, not a
                 // successful empty answer. The turn loop retries it.
-                let message = if protocol.is_anthropic() {
-                    "stream disconnected before completion: provider closed the stream without message_stop"
-                } else {
-                    "stream disconnected before completion: provider closed the stream without a finish_reason or [DONE]"
+                let message = match protocol {
+                    ProviderProtocol::AnthropicMessages
+                    | ProviderProtocol::AnthropicCompatible => {
+                        "stream disconnected before completion: provider closed the stream without message_stop"
+                    }
+                    ProviderProtocol::OpenAiResponses => {
+                        "stream disconnected before completion: provider closed the stream without response.completed"
+                    }
+                    ProviderProtocol::OpenAiChat => {
+                        "stream disconnected before completion: provider closed the stream without a finish_reason or [DONE]"
+                    }
                 };
                 Err(ProviderError::stream(message))?;
             }
@@ -2939,6 +2986,14 @@ mod tests {
         assert_eq!(
             ProviderProtocol::from_kind("anthropic-messages"),
             Some(ProviderProtocol::AnthropicCompatible)
+        );
+        assert_eq!(
+            ProviderProtocol::from_kind("openai-responses"),
+            Some(ProviderProtocol::OpenAiResponses)
+        );
+        assert_eq!(
+            ProviderProtocol::from_kind("responses"),
+            Some(ProviderProtocol::OpenAiResponses)
         );
         assert_eq!(ProviderProtocol::from_kind("unknown"), None);
     }

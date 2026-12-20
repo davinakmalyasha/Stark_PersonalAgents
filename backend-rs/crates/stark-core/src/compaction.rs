@@ -1014,7 +1014,9 @@ async fn stream_summary(
                 }
             }
             Some(Ok(ProviderEvent::Done { finish_reason })) => match finish_reason.as_deref() {
-                Some("length" | "max_tokens" | "model_context_window_exceeded") => {
+                Some(
+                    "length" | "max_tokens" | "max_output_tokens" | "model_context_window_exceeded",
+                ) => {
                     return Err(SendError::Failure(Failure::new(
                         "compaction.failed",
                         "Compaction summary reached the output token limit",

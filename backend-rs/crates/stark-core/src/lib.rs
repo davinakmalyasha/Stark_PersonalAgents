@@ -438,7 +438,7 @@ fn canonical_finish(raw: Option<&str>) -> (Value, Option<Value>) {
         Some("stop" | "end" | "end_turn" | "stop_sequence" | "pause_turn") => {
             (json!("stop"), raw_value)
         }
-        Some("length" | "max_tokens" | "model_context_window_exceeded") => {
+        Some("length" | "max_tokens" | "max_output_tokens" | "model_context_window_exceeded") => {
             (json!("length"), raw_value)
         }
         Some("tool_calls" | "function_call" | "tool-calls" | "tool_use") => {
@@ -462,7 +462,7 @@ fn announces_tool_calls(raw: Option<&str>) -> bool {
 fn is_length_finish(raw: Option<&str>) -> bool {
     matches!(
         raw,
-        Some("length" | "max_tokens" | "model_context_window_exceeded")
+        Some("length" | "max_tokens" | "max_output_tokens" | "model_context_window_exceeded")
     )
 }
 
@@ -6954,6 +6954,7 @@ mod tests {
             ("stop_sequence", "stop"),
             ("pause_turn", "stop"),
             ("max_tokens", "length"),
+            ("max_output_tokens", "length"),
             ("model_context_window_exceeded", "length"),
             ("tool_use", "tool-calls"),
             ("refusal", "content-filter"),
@@ -6966,6 +6967,7 @@ mod tests {
         assert!(announces_tool_calls(Some("tool_calls")));
         assert!(!announces_tool_calls(Some("end_turn")));
         assert!(is_length_finish(Some("max_tokens")));
+        assert!(is_length_finish(Some("max_output_tokens")));
     }
 
     /// Agent config for tests that exercise the execute-only catalog.

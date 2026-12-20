@@ -372,6 +372,14 @@ async fn deliver_subagent_report(
         "cancelled" | "interrupted" | "aborted" => "cancelled",
         other => other,
     };
+    // Under subagent_join reports list nothing, ever: no still-running list
+    // and no state="running" while outstanding work remains.
+    let join = stark_config::flags::enabled("subagent_join");
+    let outstanding = if join {
+        Vec::new()
+    } else {
+        stark_core::session_outstanding(&state.store, &child_chat_id).await
+    };
     let body = match status {
         "completed" => {
             if report.trim().is_empty() {
@@ -398,9 +406,15 @@ async fn deliver_subagent_report(
     };
     let description = child.nickname.clone();
     let agent = child.role.clone();
-    let text = format!(
-        "<background-result kind=\"subagent\" sessionID=\"{child_chat_id}\" state=\"{state_word}\" description=\"{description}\">\n{body}\n</background-result>"
-    );
+    let text = stark_core::render_subagent_notice(
+        state_word,
+        &body,
+        &child_chat_id,
+        &description,
+        &outstanding,
+        join,
+    )
+    .text;
     let job_id = child_chat_id.clone();
     let registry = stark_tools::job_registry::JobRegistry::for_root(state.harness_root.clone());
     if registry.get(&job_id).is_some() {

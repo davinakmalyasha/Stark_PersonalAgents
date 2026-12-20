@@ -55,6 +55,12 @@ mod prompt;
 pub mod push;
 pub mod references;
 mod rollout_trace;
+mod subagent_report;
+
+pub use subagent_report::{
+    OutstandingItem, SubagentNotice, format_subagent_body, render_subagent_notice,
+    session_outstanding,
+};
 
 pub use rollout_trace::{record_idle, record_turn_aborted};
 pub use rollout_trace::{record_instructions_update, record_usage, record_usage_with_source};

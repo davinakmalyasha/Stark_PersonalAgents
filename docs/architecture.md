@@ -290,8 +290,11 @@ background handle, and steer follow-ups into a live child's inbox/run loop.
 Child completion reports through upstream `SubagentCompletion` as a synthetic
 parent inbox notice (`<background-result kind="subagent" sessionID=...
 state=... description=...>` with `{source:"subagent", childID, agent, state}`
-metadata), while legacy `spawn_agent`/Codex multi-agent children keep their
-`[AGENT RESULT]` mailbox rows.
+metadata): a completed child with running owned background work lists those
+items under `Background work still running:` and uses model-text
+`state="running"` while metadata keeps the completed status (suppressed when
+`subagent_join` is enabled), while legacy `spawn_agent`/Codex multi-agent
+children keep their `[AGENT RESULT]` mailbox rows.
 
 ### Agent registry
 

@@ -32062,6 +32062,17 @@ mod history_projection_tests {
         assert_eq!(child_chat["agentKey"], json!("general"));
 
         assert!(agents.claim(&child.id).await.unwrap());
+        // A running background shell owned by the child is reported as
+        // outstanding work: the parent notice says state="running" and lists
+        // it, while job metadata still records the completed child status.
+        let mut shell = stark_tools::job_registry::JobInfo::new(
+            "child-shell",
+            stark_tools::job_registry::JobKind::Shell,
+            child.chat_id.clone(),
+        );
+        shell.shell_id = Some("shell_1".to_string());
+        shell.command = Some("bun test".to_string());
+        stark_tools::job_registry::JobRegistry::for_root(dir.path()).register(shell);
         assert!(
             crate::durable_agents::spawn_agent_run(state.clone(), agents.clone(), child.clone())
                 .await

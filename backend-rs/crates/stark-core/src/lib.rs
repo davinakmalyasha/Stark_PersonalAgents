@@ -429,18 +429,41 @@ pub struct RunContext {
 }
 
 /// Maps a provider finish_reason onto upstream's FinishReason
-/// literals, keeping the raw value when it does not map.
+/// literals, keeping the raw value when it does not map. Covers both the
+/// OpenAI Chat vocabulary and Anthropic Messages stop reasons.
 fn canonical_finish(raw: Option<&str>) -> (Value, Option<Value>) {
     // Upstream always propagates the raw provider finish string.
     let raw_value = raw.map(|value| json!(value));
     match raw {
-        Some("stop" | "end") => (json!("stop"), raw_value),
-        Some("length" | "model_context_window_exceeded") => (json!("length"), raw_value),
-        Some("tool_calls" | "function_call") => (json!("tool-calls"), raw_value),
-        Some("content_filter" | "sensitive") => (json!("content-filter"), raw_value),
+        Some("stop" | "end" | "end_turn" | "stop_sequence" | "pause_turn") => {
+            (json!("stop"), raw_value)
+        }
+        Some("length" | "max_tokens" | "model_context_window_exceeded") => {
+            (json!("length"), raw_value)
+        }
+        Some("tool_calls" | "function_call" | "tool-calls" | "tool_use") => {
+            (json!("tool-calls"), raw_value)
+        }
+        Some("content_filter" | "sensitive" | "content-filter" | "refusal") => {
+            (json!("content-filter"), raw_value)
+        }
         Some(_) => (json!("unknown"), raw_value),
         None => (json!("unknown"), None),
     }
+}
+
+fn announces_tool_calls(raw: Option<&str>) -> bool {
+    matches!(
+        raw,
+        Some("tool_calls" | "function_call" | "tool-calls" | "tool_use")
+    )
+}
+
+fn is_length_finish(raw: Option<&str>) -> bool {
+    matches!(
+        raw,
+        Some("length" | "max_tokens" | "model_context_window_exceeded")
+    )
 }
 
 /// Maps a provider error onto upstream's SessionError shape
@@ -3652,7 +3675,7 @@ async fn run_agent_inner(
             // `finish_reason: tool_calls` with no delivered call is a broken
             // turn, not an answer. This path used to persist the partial text
             // and end the run successfully.
-            if finish_reason.as_deref() == Some("tool_calls") {
+            if announces_tool_calls(finish_reason.as_deref()) {
                 empty_tool_call_retries += 1;
                 if empty_tool_call_retries > MAX_EMPTY_TOOL_CALL_RETRIES {
                     let message = format!(
@@ -3693,12 +3716,7 @@ async fn run_agent_inner(
                 );
                 continue 'turn_loop;
             }
-            if !text.trim().is_empty()
-                && matches!(
-                    finish_reason.as_deref(),
-                    Some("length") | Some("max_tokens")
-                )
-            {
+            if !text.trim().is_empty() && is_length_finish(finish_reason.as_deref()) {
                 const MAX_LENGTH_CONTINUATIONS: usize = 8;
                 length_continuations += 1;
                 if length_continuations > MAX_LENGTH_CONTINUATIONS {
@@ -4009,7 +4027,7 @@ async fn run_agent_inner(
         // `finish_reason: tool_calls` with no named call means the provider
         // broke the turn. Never persist it as a final answer (the old path
         // silently ended the run with partial output).
-        if finish_reason.as_deref() == Some("tool_calls")
+        if announces_tool_calls(finish_reason.as_deref())
             && tool_calls
                 .iter()
                 .all(|call| call.function.name.trim().is_empty())
@@ -4181,12 +4199,7 @@ async fn run_agent_inner(
         // calls: the arguments are a partial payload (this silently truncated
         // a heredoc once). Answer every call id with a clear retry
         // instruction so history stays valid and the model splits the work.
-        if !tool_calls.is_empty()
-            && matches!(
-                finish_reason.as_deref(),
-                Some("length") | Some("max_tokens")
-            )
-        {
+        if !tool_calls.is_empty() && is_length_finish(finish_reason.as_deref()) {
             let notice = "[ERROR] Your response hit the output token limit mid-tool-call, so nothing was executed. Retry with a smaller payload: split large files or heredocs into several write/edit/append calls.";
             for call in &tool_calls {
                 messages.push(ChatMessage::tool(&call.id, notice));
@@ -6934,6 +6947,27 @@ mod tests {
     use stark_providers::ProviderConfig;
     use stark_providers::ProviderError;
 
+    #[test]
+    fn canonical_finish_maps_anthropic_and_openai_stop_reasons() {
+        for (raw, expected) in [
+            ("end_turn", "stop"),
+            ("stop_sequence", "stop"),
+            ("pause_turn", "stop"),
+            ("max_tokens", "length"),
+            ("model_context_window_exceeded", "length"),
+            ("tool_use", "tool-calls"),
+            ("refusal", "content-filter"),
+        ] {
+            let (finish, raw_finish) = canonical_finish(Some(raw));
+            assert_eq!(finish, json!(expected), "{raw}");
+            assert_eq!(raw_finish, Some(json!(raw)), "{raw}");
+        }
+        assert!(announces_tool_calls(Some("tool_use")));
+        assert!(announces_tool_calls(Some("tool_calls")));
+        assert!(!announces_tool_calls(Some("end_turn")));
+        assert!(is_length_finish(Some("max_tokens")));
+    }
+
     /// Agent config for tests that exercise the execute-only catalog.
     /// Full mode itself comes from the `full_codemode` flag, which
     /// defaults on in this dev-channel test build.
@@ -7323,6 +7357,50 @@ return await tools.read({ file_path: "a.txt" })"#;
             body.push_str(&format!("data: {item}\n\n"));
         }
         body.push_str("data: [DONE]\n\n");
+        Response::builder()
+            .header(header::CONTENT_TYPE, "text/event-stream")
+            .body(Body::from(body))
+            .unwrap()
+    }
+
+    async fn mock_anthropic_tool_provider(
+        axum::extract::State(counter): axum::extract::State<Arc<AtomicUsize>>,
+        Json(_body): Json<Value>,
+    ) -> Response {
+        let turn = counter.fetch_add(1, Ordering::SeqCst);
+        let body = if turn == 0 {
+            concat!(
+                "event: message_start\n",
+                "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"mock\",\"stop_reason\":null,\"usage\":{\"input_tokens\":10,\"cache_read_input_tokens\":2,\"output_tokens\":1}}}\n\n",
+                "event: content_block_start\n",
+                "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_c1\",\"name\":\"todowrite\",\"input\":{}}}\n\n",
+                "event: content_block_delta\n",
+                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"todos\\\":\"}}\n\n",
+                "event: content_block_delta\n",
+                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"[{\\\"content\\\":\\\"x\\\",\\\"status\\\":\\\"pending\\\"}]}\"}}\n\n",
+                "event: content_block_stop\n",
+                "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                "event: message_delta\n",
+                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":5}}\n\n",
+                "event: message_stop\n",
+                "data: {\"type\":\"message_stop\"}\n\n",
+            )
+        } else {
+            concat!(
+                "event: message_start\n",
+                "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_2\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"mock\",\"stop_reason\":null,\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n",
+                "event: content_block_start\n",
+                "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                "event: content_block_delta\n",
+                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Planned\"}}\n\n",
+                "event: content_block_stop\n",
+                "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                "event: message_delta\n",
+                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":2}}\n\n",
+                "event: message_stop\n",
+                "data: {\"type\":\"message_stop\"}\n\n",
+            )
+        };
         Response::builder()
             .header(header::CONTENT_TYPE, "text/event-stream")
             .body(Body::from(body))
@@ -8198,6 +8276,121 @@ return await tools.read({ file_path: "a.txt" })"#;
             .nth(1)
             .expect("second step.ended");
         assert_eq!(stop_ended.data["finish"], "stop");
+    }
+
+    #[tokio::test]
+    async fn anthropic_protocol_streams_canonical_tool_and_finish_events() {
+        use stark_providers::ProviderProtocol;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let counter = Arc::new(AtomicUsize::new(0));
+        let app = Router::new()
+            .route("/messages", post(mock_anthropic_tool_provider))
+            .with_state(counter);
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChatStore::open(dir.path()).await.unwrap();
+        let provider = Provider::new(ProviderConfig {
+            mode: "claude".to_string(),
+            base_url: format!("http://{address}"),
+            api_key: "test".to_string(),
+            model: "claude-opus-5".to_string(),
+        })
+        .unwrap()
+        .with_protocol(ProviderProtocol::AnthropicCompatible);
+        let (tx, _rx) = broadcast::channel(512);
+        let mut events = tx.subscribe();
+        let ctx = RunContext {
+            group: None,
+            chat_id: "anthropic-tool-chat".to_string(),
+            workspace_id: "ws-harness".to_string(),
+            workspace: dir.path().to_path_buf(),
+            role: Some("General".to_string()),
+            scope: "general".to_string(),
+            depth: 0,
+            file_access: crate::FileAccess::Write,
+            model: "claude-opus-5".to_string(),
+            temperature: 0.0,
+            images: Vec::new(),
+            provider,
+            store: store.clone(),
+            questions: Arc::new(QuestionBroker::new()),
+            tx,
+            latest: Arc::new(Mutex::new(None)),
+            steering: Arc::new(Mutex::new(VecDeque::new())),
+            follow_up: Arc::new(Mutex::new(VecDeque::new())),
+            checkpoint: None,
+            cancel: CancellationToken::new(),
+            config: None,
+            on_job_done: None,
+            permission_asker: None,
+            message_id: None,
+            tool_call_id: None,
+        };
+        run_agent(ctx, "plan it".to_string()).await.unwrap();
+
+        let mut collected = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            collected.push(event);
+        }
+        let canonical: Vec<ServerEvent> = collected
+            .iter()
+            .filter(|event| {
+                event.event.starts_with("session.step.")
+                    || event.event.starts_with("session.text.")
+                    || event.event.starts_with("session.reasoning.")
+                    || event.event.starts_with("session.tool.")
+                    || event.event == "session.usage.updated"
+            })
+            .cloned()
+            .collect();
+        let kinds: Vec<&str> = canonical.iter().map(|event| event.event.as_str()).collect();
+        assert_eq!(
+            &kinds[..9],
+            vec![
+                "session.step.started",
+                "session.step.first-token",
+                "session.tool.input.started",
+                "session.tool.input.delta",
+                "session.tool.input.delta",
+                "session.tool.input.ended",
+                "session.step.streamed",
+                "session.tool.called",
+                "session.tool.success",
+            ],
+            "{kinds:?}\n{collected:?}"
+        );
+        let input_ended = canonical
+            .iter()
+            .find(|event| event.event == "session.tool.input.ended")
+            .expect("input.ended");
+        assert_eq!(input_ended.data["id"], "toolu_c1");
+        assert_eq!(
+            input_ended.data["text"],
+            json!("{\"todos\":[{\"content\":\"x\",\"status\":\"pending\"}]}")
+        );
+        let tool_ended = canonical
+            .iter()
+            .find(|event| event.event == "session.step.ended")
+            .expect("tool step ended");
+        assert_eq!(tool_ended.data["finish"], "tool-calls");
+        assert_eq!(tool_ended.data["rawFinish"], "tool_use");
+        assert_eq!(tool_ended.data["tokens"]["input"], 10);
+        assert_eq!(tool_ended.data["tokens"]["cache"]["read"], 2);
+        assert_eq!(tool_ended.data["tokens"]["output"], 5);
+        let stop_ended = canonical
+            .iter()
+            .filter(|event| event.event == "session.step.ended")
+            .nth(1)
+            .expect("second step ended");
+        assert_eq!(stop_ended.data["finish"], "stop");
+        assert_eq!(stop_ended.data["rawFinish"], "end_turn");
+        assert_eq!(stop_ended.data["tokens"]["input"], 10);
+        assert_eq!(stop_ended.data["tokens"]["output"], 2);
     }
 
     #[tokio::test]

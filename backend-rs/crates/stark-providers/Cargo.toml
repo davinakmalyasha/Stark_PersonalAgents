@@ -13,6 +13,7 @@ eventsource-stream.workspace = true
 futures-util.workspace = true
 httpdate.workspace = true
 reqwest.workspace = true
+regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 stark-contract = { path = "../stark-contract" }

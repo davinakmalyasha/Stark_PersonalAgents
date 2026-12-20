@@ -1014,13 +1014,13 @@ async fn stream_summary(
                 }
             }
             Some(Ok(ProviderEvent::Done { finish_reason })) => match finish_reason.as_deref() {
-                Some("length") | Some("max_tokens") => {
+                Some("length" | "max_tokens" | "model_context_window_exceeded") => {
                     return Err(SendError::Failure(Failure::new(
                         "compaction.failed",
                         "Compaction summary reached the output token limit",
                     )));
                 }
-                Some("content_filter") | Some("content-filter") => {
+                Some("content_filter" | "content-filter" | "refusal") => {
                     return Err(SendError::Failure(Failure::new(
                         "provider.content-filter",
                         "Compaction summary was blocked by the provider",

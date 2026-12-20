@@ -44,6 +44,25 @@ fn default_kind() -> String {
     "openai-compatible".to_string()
 }
 
+/// Provider API kinds understood by the runtime. `openai-compatible` is the
+/// legacy OpenAI Chat Completions surface; `anthropic` is the native Anthropic
+/// Messages transport and `anthropic-compatible`/`anthropic-messages` are the
+/// plain HTTP+SSE Messages surface for compatible hosts.
+pub const PROVIDER_KINDS: &[&str] = &[
+    "openai-compatible",
+    "openai-chat",
+    "chat-completions",
+    "anthropic",
+    "anthropic-compatible",
+    "anthropic-messages",
+    "messages",
+];
+
+pub fn provider_kind_supported(kind: &str) -> bool {
+    let kind = kind.trim().to_ascii_lowercase();
+    PROVIDER_KINDS.iter().any(|known| *known == kind)
+}
+
 /// One or many environment variable names. Many is used for fallbacks:
 /// `["OPENCODE_API_KEY", "DEEPSEEK_API_KEY"]`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -808,6 +827,7 @@ pub struct EffectiveAgent {
     pub tier: String,
     pub provider: String,
     pub provider_label: String,
+    pub provider_kind: String,
     pub base_url: String,
     pub model_key: String,
     pub model: String,
@@ -859,6 +879,7 @@ pub struct EffectiveAgent {
 pub struct ProviderSummary {
     pub id: String,
     pub label: String,
+    pub kind: String,
     pub base_url: String,
     pub key_env: Vec<String>,
     pub has_key: bool,
@@ -1116,6 +1137,7 @@ pub fn builtin_effective(tier: &str) -> EffectiveAgent {
         tier: tier.to_string(),
         provider: provider_id,
         provider_label: provider.label().to_string(),
+        provider_kind: provider.kind.clone(),
         base_url: provider.base_url.clone(),
         model_key,
         model,
@@ -1483,6 +1505,7 @@ impl ConfigStore {
             tier,
             provider: provider_id,
             provider_label: provider.label().to_string(),
+            provider_kind: provider.kind.clone(),
             base_url: provider.base_url.clone(),
             model_key,
             model: model_id,
@@ -1838,6 +1861,7 @@ impl ConfigStore {
             out.push(ProviderSummary {
                 id: id.clone(),
                 label: provider.label().to_string(),
+                kind: provider.kind.clone(),
                 base_url: provider.base_url.clone(),
                 key_env: provider.key_names(),
                 has_key: !self.resolve_key(id).is_empty(),
@@ -2084,6 +2108,12 @@ fn validate_providers(file: &ProvidersFile) -> Vec<String> {
         ));
     }
     for (id, provider) in &file.providers {
+        if !provider_kind_supported(&provider.kind) {
+            issues.push(format!(
+                "provider '{id}' has unsupported kind '{}'",
+                provider.kind
+            ));
+        }
         if provider.base_url.trim().is_empty() {
             issues.push(format!("provider '{id}' has an empty base_url"));
         }
@@ -2268,7 +2298,65 @@ mod tests {
         assert_eq!(effective.base_url, "https://opencode.ai/zen/go/v1");
         assert_eq!(effective.model, "deepseek-v4.1-flash");
         assert_eq!(effective.thinking.as_deref(), Some("high"));
+        assert_eq!(effective.provider_kind, "openai-compatible");
         assert!(effective.key_env.contains(&"OPENCODE_API_KEY".to_string()));
+        let summaries = store.provider_summaries();
+        assert!(
+            summaries
+                .iter()
+                .all(|provider| provider.kind == "openai-compatible")
+        );
+    }
+
+    #[test]
+    fn provider_kind_flows_into_effective_agent_and_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().join(".deep_agents/config");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let write = |kind: &str| {
+            std::fs::write(
+                config_dir.join("providers.json"),
+                serde_json::json!({
+                    "version": 1,
+                    "active": "claude",
+                    "providers": {
+                        "claude": {
+                            "kind": kind,
+                            "label": "Claude",
+                            "base_url": "https://api.anthropic.com/v1",
+                            "key_env": "ANTHROPIC_API_KEY",
+                            "models": {"chat": {"id": "claude-opus-5"}},
+                            "default_model": "chat"
+                        }
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+        };
+        write("anthropic");
+        let store = ConfigStore::open(dir.path());
+        assert!(store.issues().is_empty(), "{:?}", store.issues());
+        let effective = store.effective("developer", "workspace").unwrap();
+        assert_eq!(effective.provider, "claude");
+        assert_eq!(effective.provider_kind, "anthropic");
+        let summaries = store.provider_summaries();
+        let claude = summaries
+            .iter()
+            .find(|provider| provider.id == "claude")
+            .unwrap();
+        assert_eq!(claude.kind, "anthropic");
+
+        write("not-a-protocol");
+        store.reload();
+        assert!(
+            store
+                .issues()
+                .iter()
+                .any(|issue| issue.contains("unsupported kind 'not-a-protocol'")),
+            "{:?}",
+            store.issues()
+        );
     }
 
     #[test]

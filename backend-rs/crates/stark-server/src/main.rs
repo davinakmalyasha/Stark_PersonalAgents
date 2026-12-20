@@ -30,7 +30,9 @@ use stark_orchestration::{
     AdmissionReceipt, ClaimError, CommandClaim, FileCommandLedger, RunClaim, RunManager,
     RunSupervisor,
 };
-use stark_providers::{ChatMessage, ImagePart, Provider, ProviderConfig, ProviderSession};
+use stark_providers::{
+    ChatMessage, ImagePart, Provider, ProviderConfig, ProviderProtocol, ProviderSession,
+};
 use stark_store::{
     AgentRecord, AgentStore, CanvasStore, ChatStore, GroupStore, ScheduleRecord, ScheduleStore,
     WorkspaceRegistry, parse_schedule_time, schedule_json,
@@ -321,6 +323,7 @@ pub(crate) fn apply_requested_model(
     let model = provider.models.get(&model_key)?;
     effective.provider = canonical_provider.clone();
     effective.provider_label = provider.label().to_string();
+    effective.provider_kind = provider.kind.clone();
     effective.base_url = provider.base_url.clone();
     effective.model_key = model_key;
     effective.model = model_id.clone();
@@ -348,7 +351,10 @@ impl ServerState {
     /// Pick a different configured provider with a usable key and model. The
     /// explicit `STARK_FALLBACK_PROVIDER` wins; otherwise the first healthy
     /// other provider in `providers.json` order is used.
-    fn fallback_config(&self, effective: &EffectiveAgent) -> Option<ProviderConfig> {
+    fn fallback_config(
+        &self,
+        effective: &EffectiveAgent,
+    ) -> Option<(ProviderConfig, ProviderProtocol)> {
         let preferred = std::env::var("STARK_FALLBACK_PROVIDER")
             .ok()
             .map(|value| value.trim().to_ascii_lowercase())
@@ -381,17 +387,20 @@ impl ServerState {
             .resolve_model(&chosen.id, &requested)
             .map(|(_, model)| model)
             .unwrap_or(requested);
-        Some(ProviderConfig {
-            mode: chosen.id.clone(),
-            base_url: chosen.base_url.clone(),
-            api_key: self.config.resolve_key(&chosen.id),
-            model,
-        })
+        Some((
+            ProviderConfig {
+                mode: chosen.id.clone(),
+                base_url: chosen.base_url.clone(),
+                api_key: self.config.resolve_key(&chosen.id),
+                model,
+            },
+            ProviderProtocol::from_kind(&chosen.kind).unwrap_or(ProviderProtocol::OpenAiChat),
+        ))
     }
 
     fn attach_fallback(&self, provider: Provider, effective: &EffectiveAgent) -> Provider {
         match self.fallback_config(effective) {
-            Some(config) => provider.with_fallback(config),
+            Some((config, protocol)) => provider.with_fallback_protocol(config, protocol),
             None => provider,
         }
     }
@@ -399,6 +408,14 @@ impl ServerState {
     /// Client for the provider an agent resolved to. Falls back to the active
     /// provider only if the registry entry is missing.
     fn provider_for(&self, effective: &EffectiveAgent) -> Provider {
+        let protocol = ProviderProtocol::from_kind(&effective.provider_kind).unwrap_or_else(|| {
+            tracing::warn!(
+                "provider '{}' has unsupported kind '{}'; using OpenAI Chat Completions",
+                effective.provider,
+                effective.provider_kind
+            );
+            ProviderProtocol::OpenAiChat
+        });
         if let Some(provider) = self.providers.get(&effective.provider) {
             let resolved = self.config.resolve_key(&effective.provider);
             let current = provider.config();
@@ -411,25 +428,28 @@ impl ServerState {
             };
             let stale = !current.base_url.eq_ignore_ascii_case(&effective.base_url)
                 || current.api_key != key
-                || !current.mode.eq_ignore_ascii_case(&effective.provider);
+                || !current.mode.eq_ignore_ascii_case(&effective.provider)
+                || provider.protocol() != protocol;
             if !stale && current.model.eq_ignore_ascii_case(&effective.model) {
                 return self
                     .attach_fallback(provider.clone(), effective)
                     .with_freeform(effective.freeform.clone());
             }
-            // Hot reload: rebuild the client with the edited base/key/model.
+            // Hot reload: rebuild the client with the edited base/key/model/kind.
             let mut config = current.clone();
             config.mode = effective.provider.clone();
             config.base_url = effective.base_url.clone();
             config.api_key = key;
             config.model = effective.model.clone();
-            let rebuilt = Provider::new(config).unwrap_or_else(|error| {
-                tracing::warn!(
-                    "provider '{}' could not apply the edited config: {error}",
-                    effective.provider
-                );
-                provider.clone()
-            });
+            let rebuilt = Provider::new(config)
+                .map(|provider| provider.with_protocol(protocol))
+                .unwrap_or_else(|error| {
+                    tracing::warn!(
+                        "provider '{}' could not apply the edited config: {error}",
+                        effective.provider
+                    );
+                    provider.clone()
+                });
             return self
                 .attach_fallback(rebuilt, effective)
                 .with_freeform(effective.freeform.clone());
@@ -443,6 +463,7 @@ impl ServerState {
             api_key: self.config.resolve_key(&effective.provider),
             model: effective.model.clone(),
         })
+        .map(|provider| provider.with_protocol(protocol))
         .unwrap_or_else(|error| {
             tracing::warn!(
                 "provider '{}' could not be built on demand: {error}",
@@ -576,7 +597,9 @@ fn build_provider_map(config: &ConfigStore) -> HashMap<String, Provider> {
             api_key: config.resolve_key(&id),
             model,
         };
-        match Provider::new(provider_config) {
+        let protocol =
+            ProviderProtocol::from_kind(&summary.kind).unwrap_or(ProviderProtocol::OpenAiChat);
+        match Provider::new(provider_config).map(|provider| provider.with_protocol(protocol)) {
             Ok(provider) => {
                 providers.insert(id, provider);
             }
@@ -15148,7 +15171,11 @@ fn clear_provider_health(state: &ServerState, provider: &str) {
     }
 }
 
-async fn verify_provider_key(base_url: &str, api_key: &str) -> Result<(), (StatusCode, String)> {
+async fn verify_provider_key(
+    base_url: &str,
+    api_key: &str,
+    kind: &str,
+) -> Result<(), (StatusCode, String)> {
     let url = format!("{}/models", base_url.trim_end_matches('/'));
     let client = reqwest::Client::builder()
         .user_agent("stark-rs/0.1")
@@ -15160,17 +15187,21 @@ async fn verify_provider_key(base_url: &str, api_key: &str) -> Result<(), (Statu
                 format!("Could not create the key check client: {error}"),
             )
         })?;
-    let response = client
-        .get(url)
-        .bearer_auth(api_key)
-        .send()
-        .await
-        .map_err(|error| {
-            (
-                StatusCode::BAD_GATEWAY,
-                format!("Could not reach the provider to verify the key: {error}"),
-            )
-        })?;
+    let protocol = ProviderProtocol::from_kind(kind).unwrap_or(ProviderProtocol::OpenAiChat);
+    let mut request = client.get(url);
+    request = if protocol == ProviderProtocol::OpenAiChat {
+        request.bearer_auth(api_key)
+    } else {
+        request
+            .header("x-api-key", api_key)
+            .header("anthropic-version", "2023-06-01")
+    };
+    let response = request.send().await.map_err(|error| {
+        (
+            StatusCode::BAD_GATEWAY,
+            format!("Could not reach the provider to verify the key: {error}"),
+        )
+    })?;
     let status = response.status();
     if status.is_success() {
         return Ok(());
@@ -15326,7 +15357,7 @@ async fn add_provider_key_handler(
                 Json(json!({"error": format!("unknown provider '{provider}'")})),
             )
         })?;
-    verify_provider_key(&summary.base_url, secret)
+    verify_provider_key(&summary.base_url, secret, &summary.kind)
         .await
         .map_err(|(status, error)| (status, Json(json!({"error": error}))))?;
     state
@@ -21332,6 +21363,30 @@ mod tests {
         assert_eq!(usage["tokens"], 6930000000u64);
         assert_eq!(usage["requests"], 19893u64);
         assert_eq!(usage["by_model"][0]["model"], "deepseek-v4.1-flash");
+    }
+
+    #[test]
+    fn build_provider_map_selects_protocol_from_provider_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        write_mock_provider_config(dir.path(), "https://example.test/v1");
+        let config = ConfigStore::open(dir.path());
+        let providers = build_provider_map(&config);
+        assert_eq!(
+            providers["opencode"].protocol(),
+            ProviderProtocol::OpenAiChat
+        );
+
+        let path = dir.path().join(".deep_agents/config/providers.json");
+        let mut value: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        value["providers"]["opencode"]["kind"] = json!("anthropic");
+        std::fs::write(&path, serde_json::to_string_pretty(&value).unwrap()).unwrap();
+        config.reload();
+        let providers = build_provider_map(&config);
+        assert_eq!(
+            providers["opencode"].protocol(),
+            ProviderProtocol::AnthropicMessages
+        );
     }
 
     async fn group_provider_response(

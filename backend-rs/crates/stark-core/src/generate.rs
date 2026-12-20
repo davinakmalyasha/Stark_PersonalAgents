@@ -29,7 +29,9 @@ use std::path::{Path, PathBuf};
 use base64::Engine as _;
 use serde_json::{Value, json};
 use stark_config::{ConfigStore, ModelSpec};
-use stark_providers::{ChatMessage, Provider, ProviderConfig, ProviderError, ProviderSession};
+use stark_providers::{
+    ChatMessage, Provider, ProviderConfig, ProviderError, ProviderProtocol, ProviderSession,
+};
 use stark_tools::{ToolContext, ToolOutcome};
 
 // ---------------------------------------------------------------------------
@@ -311,10 +313,13 @@ pub fn build_provider(
         api_key: config.resolve_key(&resolved.provider_id),
         model: resolved.canonical_id.clone(),
     };
-    Provider::new(provider_config).map_err(|error| GenerateError::Unavailable {
-        message: error.to_string(),
-        service: Some("provider".to_string()),
-    })
+    let protocol = ProviderProtocol::from_kind(&spec.kind).unwrap_or(ProviderProtocol::OpenAiChat);
+    Provider::new(provider_config)
+        .map(|provider| provider.with_protocol(protocol))
+        .map_err(|error| GenerateError::Unavailable {
+            message: error.to_string(),
+            service: Some("provider".to_string()),
+        })
 }
 
 // ---------------------------------------------------------------------------

@@ -222,7 +222,7 @@ Delivered/cancelled rows are pruned after 30 days; the message is the record.
 | `stark-server` | Axum routes, SSE, pairing, composition root |
 | `stark-orchestration` | Admission, live-run registry, terminal supervisor, durable command ledger |
 | `stark-core` | Agent loop, delegation, compaction, rollout traces, workspaces |
-| `stark-providers` | OpenAI-compatible streaming, retries, tool-call deltas |
+| `stark-providers` | OpenAI Chat + Anthropic Messages protocols, streaming, retries, tool-call deltas |
 | `stark-tools` | Tool dispatch, inventory, skills, MCP, search, browser, retention |
 | `stark-store` | SQLite, JSONL sessions, rollout logs, snapshots, backups |
 | `stark-policy` | Approval policy and command rules |
@@ -239,6 +239,18 @@ unset. Provider routing and per-agent configuration live under
 `<harness>/.deep_agents/config/`. Keys come from the active entry in
 `<harness>/.deep_agents/secrets/provider_keys.json`, falling back to the
 provider's `key_env` variables in `<harness>/.env`.
+
+A provider entry's `kind` selects its wire protocol: `openai-compatible`
+(default), `openai-chat`, or `chat-completions` speak OpenAI Chat Completions;
+`anthropic` speaks the native Anthropic Messages transport (`x-api-key`,
+`anthropic-version`, `?beta=true` + interleaved-thinking beta); and
+`anthropic-compatible`, `anthropic-messages`, or `messages` speak plain
+HTTP+SSE Anthropic Messages. Anthropic lowering follows upstream request
+shapes (system blocks, tool_use/tool_result lowering, media blocks, and
+Claude 5+ effort `output_config`; default `max_tokens` 32000), and
+its stream parser maps text/thinking/tool deltas, merged usage, error frames,
+and stop reasons into Stark's canonical provider events. Unknown kinds are
+reported as config issues and fall back to OpenAI Chat.
 
 The desktop provider panel manages those saved keys through local-only
 `/api/provider/keys*` routes and reads OpenCode Go allowance from the official
@@ -454,7 +466,8 @@ Byte parity with OpenCode v2.4.1 is fixture-proven for the Code Mode surface:
 Not all provider-envelope fields are identical, because they depend on model
 policy outside Code Mode: OpenCode computes `max_tokens` from its
 models.dev output limits and context estimate, while Stark leaves the output
-cap to the provider unless `STARK_MAX_OUTPUT_TOKENS` is set; Stark always sends
+cap to the provider unless `STARK_MAX_OUTPUT_TOKENS` is set (Anthropic
+Messages uses upstream's 32000 default); Stark always sends
 its configured temperature, while OpenCode only sends one the selected
 model/agent sets; cache/store options follow each harness's provider layer.
 Stark omits `tool_choice`, matching OpenCode's normal requests. These fields do

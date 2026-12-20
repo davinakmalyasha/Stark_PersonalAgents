@@ -9,18 +9,18 @@
 //! continued-usage aggregation, and native generation options (`cachedContent`,
 //! `safetySettings`, `serviceTier`, `thinkingConfig` with budget fitting,
 //! generation options from native settings, and unknown `generationConfig`
-//! keys, plus `toolChoice` function-calling modes). Inline media output,
-//! remote video `fileData` references and multiple visible text blocks
-//! (flattened into one assistant text part) are not yet represented by
-//! Stark's contract.
+//! keys, plus `toolChoice` function-calling modes, and inline media output
+//! replay on assistant messages). Remote video `fileData` references and
+//! multiple visible text blocks (flattened into one assistant text part) are
+//! not yet represented by Stark's contract.
 
 use std::collections::{HashMap, HashSet};
 
 use serde_json::{Map, Value, json};
 
 use crate::{
-    ChatMessage, ImagePart, ProviderConfig, ProviderError, ProviderEvent, ProviderProtocol, Usage,
-    js_json, normalize_reasoning_effort,
+    ChatMessage, ImagePart, ProviderConfig, ProviderError, ProviderEvent, ProviderMedia,
+    ProviderProtocol, Usage, js_json, normalize_reasoning_effort,
 };
 
 const SKIP_THOUGHT_SIGNATURE_VALIDATOR: &str = "skip_thought_signature_validator";
@@ -420,6 +420,17 @@ pub(crate) fn build_body(input: &RequestBody<'_>) -> Result<Value, ProviderError
                     }
                     parts.push(Value::Object(item));
                 }
+                for image in &message.images {
+                    let mut lowered = lower_media(image)?;
+                    if let Some(object) = lowered.as_object_mut()
+                        && let Some(signature) = image.native.as_ref().and_then(|native| {
+                            native.thought_signature(input.config, &metadata_key)
+                        })
+                    {
+                        object.insert("thoughtSignature".to_string(), json!(signature));
+                    }
+                    parts.push(lowered);
+                }
                 if let Some(calls) = &message.tool_calls {
                     // Parallel Gemini 3 calls may carry one signature on the
                     // first call; unsigned sibling calls stay unsigned after
@@ -783,9 +794,21 @@ impl GeminiStreamParser {
                         self.text_signature = Some(signature.to_string());
                     }
                 }
-                if part.get("inlineData").is_some() {
-                    // Generated inline media is not represented by Stark's
-                    // ProviderEvent surface yet.
+                if let Some(inline) = part.get("inlineData") {
+                    let Some(inline) = inline.as_object() else {
+                        return Err(stream_error("Invalid gemini stream event"));
+                    };
+                    let Some(mime_type) = inline.get("mimeType").and_then(Value::as_str) else {
+                        return Err(stream_error("Invalid gemini stream event"));
+                    };
+                    let Some(data) = inline.get("data").and_then(Value::as_str) else {
+                        return Err(stream_error("Invalid gemini stream event"));
+                    };
+                    events.push(ProviderEvent::Media(Box::new(ProviderMedia {
+                        mime_type: mime_type.to_string(),
+                        data: data.to_string(),
+                        native: signature.map(thought_signature_native),
+                    })));
                     continue;
                 }
                 if let Some(text) = part.get("text").and_then(Value::as_str) {
@@ -1148,6 +1171,7 @@ mod tests {
             vec![ImagePart {
                 url: "data:image/png;base64,AAAA".to_string(),
                 note: "screen".to_string(),
+                native: None,
             }],
         )];
         let body = build_body(&RequestBody {
@@ -1175,6 +1199,7 @@ mod tests {
             vec![ImagePart {
                 url: "https://example.test/x.png".to_string(),
                 note: String::new(),
+                native: None,
             }],
         )];
         let error = build_body(&RequestBody {
@@ -2246,10 +2271,12 @@ mod tests {
                     ImagePart {
                         url: data_url("image/png", "AAECAw=="),
                         note: "pixel.png".to_string(),
+                        native: None,
                     },
                     ImagePart {
                         url: data_url("application/pdf", "JVBERi0xLjQ="),
                         note: String::new(),
+                        native: None,
                     },
                 ],
             ),
@@ -2311,6 +2338,7 @@ mod tests {
                 vec![ImagePart {
                     url: data_url("image/png", "AAECAw=="),
                     note: "pixel.png".to_string(),
+                    native: None,
                 }],
             ),
         ];
@@ -2369,6 +2397,7 @@ mod tests {
                 vec![ImagePart {
                     url: data_url("image/png", "AAEC"),
                     note: String::new(),
+                    native: None,
                 }],
             ),
             tool_with_images(
@@ -2378,6 +2407,7 @@ mod tests {
                 vec![ImagePart {
                     url: data_url("image/jpeg", "/9j/"),
                     note: String::new(),
+                    native: None,
                 }],
             ),
         ];
@@ -2433,6 +2463,7 @@ mod tests {
                 vec![ImagePart {
                     url: data_url("image/png", "AAEC"),
                     note: String::new(),
+                    native: None,
                 }],
             ),
             ChatMessage::system("Update."),
@@ -2492,6 +2523,7 @@ mod tests {
                 vec![ImagePart {
                     url: data_url("image/png", "AAEC"),
                     note: String::new(),
+                    native: None,
                 }],
             ),
             tool_with_images("call_2", "shot", "no image here", Vec::new()),
@@ -2650,6 +2682,107 @@ mod tests {
                 native: Some(&json!({"toolChoice": {"type": "sometimes"}})),
             })
             .is_err()
+        );
+    }
+
+    #[test]
+    fn stream_parser_emits_inline_media_events_and_replays_them() {
+        let chunk = json!({
+            "candidates": [{
+                "content": {
+                    "role": "model",
+                    "parts": [
+                        {
+                            "inlineData": {"mimeType": "image/png", "data": "AAECAw=="},
+                            "thoughtSignature": "sig_1",
+                        },
+                        {
+                            "inlineData": {"mimeType": "image/jpeg", "data": "BAUG"},
+                        },
+                        {"text": "Done"},
+                    ],
+                },
+                "finishReason": "STOP",
+            }],
+        });
+        let mut parser = GeminiStreamParser::default();
+        let mut events = parser.parse_event(&chunk.to_string()).unwrap();
+        events.extend(parser.finish());
+        assert!(matches!(
+            &events[0],
+            ProviderEvent::Media(media)
+                if media.mime_type == "image/png"
+                    && media.data == "AAECAw=="
+                    && media.native == Some(json!({"thoughtSignature": "sig_1"}))
+        ));
+        assert!(matches!(
+            &events[1],
+            ProviderEvent::Media(media)
+                if media.mime_type == "image/jpeg" && media.data == "BAUG" && media.native.is_none()
+        ));
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, ProviderEvent::Text(text) if text == "Done"))
+        );
+        assert!(
+            parser
+                .parse_event(
+                    &json!({
+                        "candidates": [{"content": {"role": "model", "parts": [{"inlineData": {"mimeType": "image/png"}}]}}],
+                    })
+                    .to_string(),
+                )
+                .is_err()
+        );
+
+        let config = test_config("google", "gemini-3-pro");
+        let messages = vec![
+            ChatMessage::user("Draw a cat"),
+            ChatMessage {
+                role: "assistant".to_string(),
+                content: Some("Here you go.".to_string()),
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+                images: vec![ImagePart {
+                    url: "data:image/png;base64,AAECAw==".to_string(),
+                    note: String::new(),
+                    native: Some(crate::NativeContent::new(
+                        json!({"thoughtSignature": "sig_1"}),
+                        "google",
+                        "gemini-3-pro",
+                        "google",
+                    )),
+                }],
+                reasoning: Vec::new(),
+                text_native: None,
+                compaction: None,
+            },
+            ChatMessage::user("Now make it orange"),
+        ];
+        let body = build_body(&RequestBody {
+            config: &config,
+            messages: &messages,
+            tools: &[],
+            temperature: 0.0,
+            effort: None,
+            max_output_tokens: None,
+            native: None,
+        })
+        .unwrap();
+        assert_eq!(
+            body["contents"][1],
+            json!({
+                "role": "model",
+                "parts": [
+                    {"text": "Here you go."},
+                    {
+                        "inlineData": {"mimeType": "image/png", "data": "AAECAw=="},
+                        "thoughtSignature": "sig_1",
+                    },
+                ],
+            })
         );
     }
 }

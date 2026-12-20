@@ -2360,10 +2360,12 @@ mod tests {
                 ImagePart {
                     url: "data:image/png;base64,AAAA".to_string(),
                     note: "screen".to_string(),
+                    native: None,
                 },
                 ImagePart {
                     url: "https://example.test/x.png".to_string(),
                     note: String::new(),
+                    native: None,
                 },
             ],
         )];
@@ -3428,6 +3430,7 @@ mod tests {
             vec![ImagePart {
                 url: "data:image/png;base64,AAECAw==".to_string(),
                 note: String::new(),
+                native: None,
             }],
         )];
         let body = build_with_cache(

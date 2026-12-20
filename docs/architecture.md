@@ -313,7 +313,8 @@ Gemini 3 and hoisted legacy media turns on Gemini 2.5), Gemini effort
 (`cachedContent`, `safetySettings`, `serviceTier`, budget-fitted
 `thinkingConfig`, `toolChoice` function-calling modes, standard generation
 options `maxTokens`/`topP`/`topK`/penalties/`seed`/`stop`, unknown
-`generationConfig` pass-through), continuation-token
+`generationConfig` pass-through), inline media output events and generated
+assistant media replay with `thoughtSignature`, continuation-token
 request chaining with continued-usage aggregation, and cumulative
 `usageMetadata`; its stream parser maps thought/text/function-call parts
 (including per-part `thoughtSignature` metadata) and finish reasons into the

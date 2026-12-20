@@ -1701,10 +1701,12 @@ mod tests {
                 crate::ImagePart {
                     url: "data:image/png;base64,AAAA".to_string(),
                     note: "screen".to_string(),
+                    native: None,
                 },
                 crate::ImagePart {
                     url: "https://example.test/x.png".to_string(),
                     note: String::new(),
+                    native: None,
                 },
             ],
         )];

@@ -3188,10 +3188,12 @@ mod tests {
                 ImagePart {
                     url: b64_url("image/png", "AAAA"),
                     note: "screen".to_string(),
+                    native: None,
                 },
                 ImagePart {
                     url: b64_url("image/jpg", "CCCC"),
                     note: String::new(),
+                    native: None,
                 },
             ],
         )];
@@ -3211,14 +3213,17 @@ mod tests {
                 ImagePart {
                     url: data_url("application/pdf", b"PDFDATA"),
                     note: "report_v1.2?.pdf".to_string(),
+                    native: None,
                 },
                 ImagePart {
                     url: data_url("application/pdf", b"PDFDATA"),
                     note: "report v1 2.pdf".to_string(),
+                    native: None,
                 },
                 ImagePart {
                     url: data_url("text/plain", b"Hello"),
                     note: String::new(),
+                    native: None,
                 },
             ],
         )];
@@ -3257,6 +3262,7 @@ mod tests {
             vec![ImagePart {
                 url: "https://example.test/image.png".to_string(),
                 note: String::new(),
+                native: None,
             }],
         )];
         let error = build(&config, &remote, &[], None, None, None).unwrap_err();
@@ -3270,6 +3276,7 @@ mod tests {
             vec![ImagePart {
                 url: "data:image/png;base64,not base64!".to_string(),
                 note: String::new(),
+                native: None,
             }],
         )];
         let error = build(&config, &bad_base64, &[], None, None, None).unwrap_err();
@@ -3285,6 +3292,7 @@ mod tests {
             vec![ImagePart {
                 url: data_url("image/svg+xml", b"x"),
                 note: String::new(),
+                native: None,
             }],
         )];
         let error = build(&config, &unsupported_image, &[], None, None, None).unwrap_err();
@@ -3300,6 +3308,7 @@ mod tests {
             vec![ImagePart {
                 url: data_url("application/x-tar", b"x"),
                 note: String::new(),
+                native: None,
             }],
         )];
         let error = build(&config, &unsupported_doc, &[], None, None, None).unwrap_err();
@@ -3319,6 +3328,7 @@ mod tests {
             vec![ImagePart {
                 url: data_url("audio/x-wav", &[1, 2, 3]),
                 note: String::new(),
+                native: None,
             }],
         )];
         let body = build(&config, &messages, &[], None, None, None).unwrap();
@@ -3345,6 +3355,7 @@ mod tests {
                 images: vec![ImagePart {
                     url: b64_url("image/png", "AAAA"),
                     note: String::new(),
+                    native: None,
                 }],
                 reasoning: Vec::new(),
                 text_native: None,
@@ -3381,6 +3392,7 @@ mod tests {
                 images: vec![ImagePart {
                     url: b64_url("image/png", "AAAA"),
                     note: String::new(),
+                    native: None,
                 }],
                 reasoning: Vec::new(),
                 text_native: None,
@@ -3395,6 +3407,7 @@ mod tests {
                 images: vec![ImagePart {
                     url: b64_url("image/jpeg", "BBBB"),
                     note: String::new(),
+                    native: None,
                 }],
                 reasoning: Vec::new(),
                 text_native: None,
@@ -4784,6 +4797,7 @@ mod tests {
                 vec![ImagePart {
                     url: b64_url("image/png", "AAECAw=="),
                     note: String::new(),
+                    native: None,
                 }],
             )],
             &[],

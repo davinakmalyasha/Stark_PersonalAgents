@@ -3187,6 +3187,7 @@ async fn run_agent_inner(
                 vec![ImagePart {
                     url: image.url,
                     note: image.note,
+                    native: None,
                 }],
             ));
             last_continuous_screen = Some(Instant::now());
@@ -3735,6 +3736,10 @@ async fn run_agent_inner(
                 ),
                 Ok(ProviderEvent::Compaction { provider, text }) => {
                     *step_compaction = Some(ChatCompaction { provider, text });
+                }
+                Ok(ProviderEvent::Media(_)) => {
+                    // Upstream's session runner does not persist provider
+                    // generated media events yet; keep them off the text path.
                 }
                 Ok(ProviderEvent::Done {
                     finish_reason: reason,
@@ -5163,6 +5168,7 @@ async fn run_agent_inner(
                 .map(|image| ImagePart {
                     url: image.url,
                     note: image.note,
+                    native: None,
                 })
                 .collect();
             // Durable record (externalized like user images) so tool
@@ -5884,6 +5890,7 @@ fn run_input_images(input: &RunInput) -> Vec<ImagePart> {
         .map(|image| ImagePart {
             url: image.url.clone(),
             note: image.note.clone(),
+            native: None,
         })
         .collect()
 }
@@ -9830,6 +9837,7 @@ return await tools.read({ file_path: "a.txt" })"#;
             images: vec![ImagePart {
                 url: data_url.clone(),
                 note: "shot".to_string(),
+                native: None,
             }],
             provider,
             store: store.clone(),

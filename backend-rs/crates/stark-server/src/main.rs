@@ -3238,6 +3238,7 @@ Attached files:
             .map(|image| ImagePart {
                 url: image.data_url(),
                 note: image.name,
+                native: None,
             })
             .collect();
     let root_access = agent_access_for(&agent, 0, false);
@@ -4164,6 +4165,7 @@ fn spawn_follow_up_run_input(
             .map(|image| ImagePart {
                 url: image.url.clone(),
                 note: image.note.clone(),
+                native: None,
             })
             .collect(),
         provider: state.provider_for(&target.effective),
@@ -10534,6 +10536,7 @@ async fn session_generate_handler(
             images.push(ImagePart {
                 url: format!("data:{};base64,{}", file.mime(), file.data_b64()),
                 note: name.to_string(),
+                native: None,
             });
         }
     }

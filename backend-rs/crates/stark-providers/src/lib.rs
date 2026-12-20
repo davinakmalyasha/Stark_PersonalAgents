@@ -511,6 +511,10 @@ pub struct ImagePart {
     pub url: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub note: String,
+    /// Provider-native replay metadata for an assistant-generated media part
+    /// (e.g. Gemini `thoughtSignature`). Never serialized on wire images.
+    #[serde(skip)]
+    pub native: Option<NativeContent>,
 }
 
 /// One timed transcription segment or word (upstream
@@ -1102,10 +1106,21 @@ pub enum ProviderEvent {
         provider: String,
         text: Option<String>,
     },
+    /// Provider-generated media output (e.g. Gemini inline image) emitted
+    /// inside the stream with optional replay metadata.
+    Media(Box<ProviderMedia>),
     Usage(Usage),
     Done {
         finish_reason: Option<String>,
     },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProviderMedia {
+    pub mime_type: String,
+    pub data: String,
+    /// Flat provider-native metadata (e.g. Gemini `thoughtSignature`).
+    pub native: Option<Value>,
 }
 
 #[derive(Debug, Error)]
@@ -4205,6 +4220,7 @@ mod tests {
             vec![ImagePart {
                 url: "data:image/png;base64,AAAA".to_string(),
                 note: "screen".to_string(),
+                native: None,
             }],
         );
         let value = serde_json::to_value(&message).unwrap();
@@ -5354,6 +5370,7 @@ x"
                 vec![ImagePart {
                     url: "data:image/png;base64,AA==".to_string(),
                     note: String::new(),
+                    native: None,
                 }],
             ),
             ChatMessage::system("catalog changed"),

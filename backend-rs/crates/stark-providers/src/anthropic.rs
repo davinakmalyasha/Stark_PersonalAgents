@@ -6,9 +6,9 @@
 //! binding defaults, signed / redacted reasoning replay, and automatic
 //! prompt-cache breakpoints (`cache_control` on the last tool, system
 //! boundaries and conversation tail, with request TTL and the four-breakpoint
-//! cap). Explicit per-part `CacheHint`s, hosted server tools, compaction
-//! blocks and mid-conversation tool updates are not yet represented by
-//! Stark's `ChatMessage` contract.
+//! cap), hosted server tool call/result round-trips, in-band compaction
+//! blocks and mid-conversation tool updates. Provider-native compaction
+//! lifecycle persistence is owned by the caller (upstream contract).
 
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
@@ -19,8 +19,8 @@ use serde_json::{Map, Value, json};
 
 use crate::cache::{Breakpoints, CacheSetting, MessageMark, valid_ttl as valid_cache_ttl};
 use crate::{
-    ChatMessage, ImagePart, ProviderConfig, ProviderError, ProviderEvent, ProviderProtocol,
-    ProviderSession, Usage, js_json, usage_cache_ttl, wrap_system_update,
+    ChatMessage, HostedToolResult, ImagePart, ProviderConfig, ProviderError, ProviderEvent,
+    ProviderProtocol, ProviderSession, Usage, js_json, usage_cache_ttl, wrap_system_update,
 };
 
 pub(crate) const DEFAULT_MAX_TOKENS: u64 = 32_000;
@@ -793,6 +793,40 @@ struct HeldUpdate {
     cache: bool,
 }
 
+fn server_tool_result_type(name: &str) -> Option<&'static str> {
+    match name {
+        "web_search" => Some("web_search_tool_result"),
+        "code_execution" => Some("code_execution_tool_result"),
+        "web_fetch" => Some("web_fetch_tool_result"),
+        _ => None,
+    }
+}
+
+fn lower_server_tool_result(
+    id: &str,
+    name: &str,
+    result: &HostedToolResult,
+) -> Result<Value, ProviderError> {
+    let wire_type = server_tool_result_type(name).ok_or_else(|| {
+        invalid_request(format!(
+            "Anthropic Messages does not know how to round-trip server tool result for {name}"
+        ))
+    })?;
+    // Prefer the provider-owned replay payload; fall back to the result value
+    // for histories constructed directly from provider events.
+    let payload = result
+        .native
+        .as_ref()
+        .and_then(|native| native.get("result"))
+        .cloned()
+        .unwrap_or_else(|| result.content.clone());
+    Ok(json!({
+        "type": wire_type,
+        "tool_use_id": scrub_tool_call_id(id),
+        "content": payload,
+    }))
+}
+
 pub(crate) fn build_body(input: &RequestBody<'_>) -> Result<Value, ProviderError> {
     let model = input.config.model.as_str();
     let policy =
@@ -899,11 +933,59 @@ pub(crate) fn build_body(input: &RequestBody<'_>) -> Result<Value, ProviderError
             }
             "assistant" => {
                 let mut blocks = Vec::new();
+                if let Some(compaction) = &message.compaction {
+                    if compaction.provider != input.config.mode {
+                        return Err(invalid_request(
+                            "Compaction state must be replayed to its originating provider and API",
+                        ));
+                    }
+                    // Summary compaction carries `text: string | null`; null
+                    // marks a provider-failed checkpoint and replays verbatim.
+                    blocks.push(json!({
+                        "type": "compaction",
+                        "content": compaction.text,
+                    }));
+                }
                 for part in &message.reasoning {
                     if let Some(block) = lower_reasoning_block(part, input.config) {
                         blocks.push(block);
                     }
                 }
+                let mut server_blocks = Vec::new();
+                let mut client_blocks = Vec::new();
+                if let Some(calls) = &message.tool_calls {
+                    for call in calls {
+                        let arguments = call.function.arguments.trim();
+                        let tool_input = if arguments.is_empty() {
+                            json!({})
+                        } else {
+                            serde_json::from_str::<Value>(arguments).unwrap_or_else(|_| json!({}))
+                        };
+                        if call.provider_executed {
+                            server_blocks.push(json!({
+                                "type": "server_tool_use",
+                                "id": scrub_tool_call_id(&call.id),
+                                "name": call.function.name,
+                                "input": tool_input,
+                            }));
+                            if let Some(result) = &call.hosted_result {
+                                server_blocks.push(lower_server_tool_result(
+                                    &call.id,
+                                    &call.function.name,
+                                    result,
+                                )?);
+                            }
+                            continue;
+                        }
+                        client_blocks.push(json!({
+                            "type": "tool_use",
+                            "id": scrub_tool_call_id(&call.id),
+                            "name": call.function.name,
+                            "input": tool_input,
+                        }));
+                    }
+                }
+                blocks.extend(server_blocks);
                 if let Some(text) = message.content.as_deref()
                     && !text.trim().is_empty()
                 {
@@ -913,29 +995,12 @@ pub(crate) fn build_body(input: &RequestBody<'_>) -> Result<Value, ProviderError
                     }
                     blocks.push(block);
                 }
-                let mut last_tool_index = None;
-                if let Some(calls) = &message.tool_calls {
-                    for call in calls {
-                        let arguments = call.function.arguments.trim();
-                        let input = if arguments.is_empty() {
-                            json!({})
-                        } else {
-                            serde_json::from_str::<Value>(arguments).unwrap_or_else(|_| json!({}))
-                        };
-                        last_tool_index = Some(blocks.len());
-                        blocks.push(json!({
-                            "type": "tool_use",
-                            "id": scrub_tool_call_id(&call.id),
-                            "name": call.function.name,
-                            "input": input,
-                        }));
-                    }
-                }
                 if message_mark == MessageMark::Tool
-                    && let Some(tool_index) = last_tool_index
+                    && let Some(last) = client_blocks.last_mut()
                 {
-                    mark_cache_control(&mut blocks[tool_index], &mut breakpoints, ttl);
+                    mark_cache_control(last, &mut breakpoints, ttl);
                 }
+                blocks.extend(client_blocks);
                 if !blocks.is_empty() {
                     release_held(&mut messages, &mut held, &mut breakpoints, ttl);
                     messages.push(json!({"role": "assistant", "content": blocks}));
@@ -1120,7 +1185,9 @@ fn splits_local_tool_results(messages: &[ChatMessage], index: usize) -> bool {
             "assistant" => {
                 if let Some(calls) = &message.tool_calls {
                     for call in calls {
-                        pending.insert(call.id.clone());
+                        if !call.provider_executed {
+                            pending.insert(call.id.clone());
+                        }
                     }
                 }
             }
@@ -1295,15 +1362,15 @@ pub(crate) fn accepts_sse_frame(event_name: &str, data: &str) -> bool {
     true
 }
 
-fn stream_error(message: impl Into<String>) -> ProviderError {
-    ProviderError::Stream {
+fn invalid_output(message: impl Into<String>) -> ProviderError {
+    ProviderError::InvalidOutput {
         message: message.into(),
-        retry_after: None,
+        status: Some(200),
     }
 }
 
 fn invalid_stream_event() -> ProviderError {
-    stream_error("Invalid anthropic/messages stream event")
+    invalid_output("Invalid anthropic/messages stream event")
 }
 
 fn valid_iteration_usage(object: &Map<String, Value>) -> bool {
@@ -1549,18 +1616,35 @@ enum BlockState {
         id: String,
         name: String,
         raw: String,
+        provider_executed: bool,
     },
 }
 
-#[derive(Default)]
 pub(crate) struct AnthropicStreamParser {
+    provider: String,
     usage: Option<UsageBreakdown>,
     blocks: BTreeMap<u64, BlockState>,
     compactions: BTreeMap<u64, Option<String>>,
     pending_finish: Option<String>,
 }
 
+impl Default for AnthropicStreamParser {
+    fn default() -> Self {
+        Self::new("anthropic")
+    }
+}
+
 impl AnthropicStreamParser {
+    pub(crate) fn new(provider: impl Into<String>) -> Self {
+        Self {
+            provider: provider.into(),
+            usage: None,
+            blocks: BTreeMap::new(),
+            compactions: BTreeMap::new(),
+            pending_finish: None,
+        }
+    }
+
     fn merge_usage(&mut self, usage: UsageBreakdown) {
         self.usage = merge_usage(self.usage.take(), Some(usage));
     }
@@ -1643,7 +1727,7 @@ impl AnthropicStreamParser {
             }
             "content_block_start" => self.on_content_block_start(event),
             "content_block_delta" => self.on_content_block_delta(event),
-            "content_block_stop" => Ok(self.on_content_block_stop(event)),
+            "content_block_stop" => self.on_content_block_stop(event),
             "message_delta" => {
                 let Some(delta) = event.get("delta") else {
                     return Err(invalid_stream_event());
@@ -1716,7 +1800,7 @@ impl AnthropicStreamParser {
         }
         if block_type == "tool_use" || block_type == "server_tool_use" {
             let Some(index) = Self::event_index(event) else {
-                return Err(stream_error(format!(
+                return Err(invalid_output(format!(
                     "Anthropic {block_type} missing index"
                 )));
             };
@@ -1725,13 +1809,11 @@ impl AnthropicStreamParser {
                 .and_then(Value::as_str)
                 .filter(|id| !id.is_empty())
             else {
-                return Err(stream_error(format!(
+                return Err(invalid_output(format!(
                     "Anthropic tool_use missing id at index {index}"
                 )));
             };
-            if block_type == "server_tool_use" {
-                return Ok(Vec::new());
-            }
+            let provider_executed = block_type == "server_tool_use";
             let name = block
                 .get("name")
                 .and_then(Value::as_str)
@@ -1748,6 +1830,7 @@ impl AnthropicStreamParser {
                     id: id.to_string(),
                     name: name.clone(),
                     raw: initial.unwrap_or_default(),
+                    provider_executed,
                 },
             );
             return Ok(vec![ProviderEvent::ToolCall {
@@ -1755,6 +1838,33 @@ impl AnthropicStreamParser {
                 id: Some(id.to_string()),
                 name: Some(name),
                 arguments: None,
+                provider_executed,
+            }]);
+        }
+        if SERVER_TOOL_RESULT_TYPES.contains(&block_type) {
+            let name = match block_type {
+                "web_search_tool_result" => "web_search",
+                "code_execution_tool_result" => "code_execution",
+                "web_fetch_tool_result" => "web_fetch",
+                _ => unreachable!(),
+            };
+            let content = block.get("content").cloned().unwrap_or(Value::Null);
+            let is_error = content
+                .as_object()
+                .and_then(|content| content.get("type"))
+                .and_then(Value::as_str)
+                .is_some_and(|kind| kind.ends_with("_tool_result_error"));
+            let native = json!({"blockType": block_type, "result": content});
+            return Ok(vec![ProviderEvent::ToolResult {
+                id: block
+                    .get("tool_use_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                name: name.to_string(),
+                content: Box::new(content),
+                is_error,
+                native: Some(Box::new(native)),
             }]);
         }
         if block_type == "text" {
@@ -1897,30 +2007,37 @@ impl AnthropicStreamParser {
                 if partial.is_empty() {
                     return Ok(Vec::new());
                 }
-                let Some(BlockState::Tool { raw, .. }) = self.blocks.get_mut(&index) else {
+                let Some(BlockState::Tool {
+                    raw,
+                    provider_executed,
+                    ..
+                }) = self.blocks.get_mut(&index)
+                else {
                     return Ok(Vec::new());
                 };
+                let provider_executed = *provider_executed;
                 raw.push_str(partial);
                 Ok(vec![ProviderEvent::ToolCall {
                     index: index as usize,
                     id: None,
                     name: None,
                     arguments: Some(partial.to_string()),
+                    provider_executed,
                 }])
             }
             Some("compaction_delta") => {
                 let Some(index) = index else {
-                    return Err(stream_error(
+                    return Err(invalid_output(
                         "Compaction delta is missing its block or content",
                     ));
                 };
                 if !self.compactions.contains_key(&index) {
-                    return Err(stream_error(
+                    return Err(invalid_output(
                         "Compaction delta is missing its block or content",
                     ));
                 }
                 let Some(content) = delta.get("content") else {
-                    return Err(stream_error(
+                    return Err(invalid_output(
                         "Compaction delta is missing its block or content",
                     ));
                 };
@@ -1936,32 +2053,60 @@ impl AnthropicStreamParser {
         }
     }
 
-    fn on_content_block_stop(&mut self, event: &Map<String, Value>) -> Vec<ProviderEvent> {
+    fn on_content_block_stop(
+        &mut self,
+        event: &Map<String, Value>,
+    ) -> Result<Vec<ProviderEvent>, ProviderError> {
         let Some(index) = Self::event_index(event) else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
-        if self.compactions.remove(&index).is_some() {
-            return Vec::new();
+        if let Some(text) = self.compactions.remove(&index) {
+            return Ok(vec![ProviderEvent::Compaction {
+                provider: self.provider.clone(),
+                text,
+            }]);
         }
         match self.blocks.remove(&index) {
-            Some(BlockState::Thinking { signature, .. }) => vec![ProviderEvent::ReasoningEnd {
+            Some(BlockState::Thinking { signature, .. }) => Ok(vec![ProviderEvent::ReasoningEnd {
                 native: signature.map(|signature| json!({"signature": signature})),
                 text: None,
-            }],
-            Some(BlockState::Tool { id, name, raw }) => vec![ProviderEvent::ToolCallFinal {
-                index: index as usize,
-                id: Some(id),
-                name: Some(name),
-                arguments: raw,
-                header: None,
-            }],
-            _ => Vec::new(),
+            }]),
+            Some(BlockState::Tool {
+                id,
+                name,
+                raw,
+                provider_executed,
+            }) => {
+                let arguments = if provider_executed {
+                    if raw.trim().is_empty() {
+                        "{}".to_string()
+                    } else {
+                        serde_json::from_str::<Value>(&raw).map_err(|_| {
+                            invalid_output(format!(
+                                "Invalid JSON input for anthropic-messages tool call {name}"
+                            ))
+                        })?;
+                        raw
+                    }
+                } else {
+                    raw
+                };
+                Ok(vec![ProviderEvent::ToolCallFinal {
+                    index: index as usize,
+                    id: Some(id),
+                    name: Some(name),
+                    arguments,
+                    header: None,
+                    provider_executed,
+                }])
+            }
+            _ => Ok(Vec::new()),
         }
     }
 
     fn on_message_stop(&mut self) -> Result<Vec<ProviderEvent>, ProviderError> {
         if !self.compactions.is_empty() {
-            return Err(stream_error(
+            return Err(invalid_output(
                 "Response ended with an incomplete compaction block",
             ));
         }
@@ -1975,13 +2120,31 @@ impl AnthropicStreamParser {
                         text: None,
                     });
                 }
-                BlockState::Tool { id, name, raw } => {
+                BlockState::Tool {
+                    id,
+                    name,
+                    raw,
+                    provider_executed,
+                } => {
+                    let arguments = if provider_executed && !raw.trim().is_empty() {
+                        serde_json::from_str::<Value>(&raw).map_err(|_| {
+                            invalid_output(format!(
+                                "Invalid JSON input for anthropic-messages tool call {name}"
+                            ))
+                        })?;
+                        raw
+                    } else if provider_executed {
+                        "{}".to_string()
+                    } else {
+                        raw
+                    };
                     events.push(ProviderEvent::ToolCallFinal {
                         index: index as usize,
                         id: Some(id),
                         name: Some(name),
-                        arguments: raw,
+                        arguments,
                         header: None,
+                        provider_executed,
                     });
                 }
                 BlockState::Text => {}
@@ -2252,9 +2415,14 @@ mod tests {
             .parse_event(r#"{"type":"content_block_delta","delta":"bad"}"#)
             .unwrap_err();
         assert!(
-            matches!(invalid, ProviderError::Stream { ref message, .. } if message == "Invalid anthropic/messages stream event"),
+            matches!(
+                invalid,
+                ProviderError::InvalidOutput { ref message, status: Some(200) }
+                    if message == "Invalid anthropic/messages stream event"
+            ),
             "{invalid}"
         );
+        assert!(!invalid.is_retryable());
         assert!(accepts_sse_frame("message_start", "{}"));
         assert!(!accepts_sse_frame("message_start", ""));
         assert!(!accepts_sse_frame("message_start", "null"));
@@ -2440,21 +2608,22 @@ mod tests {
                 id: Some(id),
                 name: Some(name),
                 arguments: None,
+                provider_executed: false,
             } if id == "toolu_1" && name == "read"
         ));
         assert!(matches!(
             &events[5],
-            ProviderEvent::ToolCall { index: 2, id: None, name: None, arguments: Some(text) }
+            ProviderEvent::ToolCall { index: 2, id: None, name: None, arguments: Some(text) , provider_executed: false}
                 if text == "{\"file_path\":"
         ));
         assert!(matches!(
             &events[6],
-            ProviderEvent::ToolCall { index: 2, id: None, name: None, arguments: Some(text) }
+            ProviderEvent::ToolCall { index: 2, id: None, name: None, arguments: Some(text) , provider_executed: false}
                 if text == "\"a.txt\"}"
         ));
         assert!(matches!(
             &events[7],
-            ProviderEvent::ToolCallFinal { index: 2, id: Some(id), name: Some(name), arguments, header: None }
+            ProviderEvent::ToolCallFinal { index: 2, id: Some(id), name: Some(name), arguments, header: None , provider_executed: false}
                 if id == "toolu_1" && name == "read" && arguments == "{\"file_path\":\"a.txt\"}"
         ));
         assert!(matches!(
@@ -3351,5 +3520,322 @@ mod tests {
                 }],
             })
         );
+    }
+
+    fn parse_stream_events(data: &[&str]) -> Result<Vec<ProviderEvent>, ProviderError> {
+        let mut parser = AnthropicStreamParser::new("anthropic");
+        let mut events = Vec::new();
+        for line in data {
+            events.extend(parser.parse_event(line)?);
+        }
+        Ok(events)
+    }
+
+    #[test]
+    fn stream_decodes_server_tool_use_and_typed_result() {
+        let events = parse_stream_events(&[
+            r#"{"type":"message_start","message":{"usage":{"input_tokens":5}}}"#,
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","id":"srvtoolu_abc","name":"web_search"}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"query\":\"effect 4\"}"}}"#,
+            r#"{"type":"content_block_stop","index":0}"#,
+            r#"{"type":"content_block_start","index":1,"content_block":{"type":"web_search_tool_result","tool_use_id":"srvtoolu_abc","content":[{"type":"web_search_result","url":"https://example.com","title":"Example"}]}}"#,
+            r#"{"type":"content_block_stop","index":1}"#,
+            r#"{"type":"content_block_start","index":2,"content_block":{"type":"text","text":""}}"#,
+            r#"{"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"Found it."}}"#,
+            r#"{"type":"content_block_stop","index":2}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":8}}"#,
+            r#"{"type":"message_stop"}"#,
+        ])
+        .unwrap();
+        assert!(matches!(
+            &events[0],
+            ProviderEvent::ToolCall { index: 0, id: Some(id), name: Some(name), arguments: None, provider_executed: true }
+                if id == "srvtoolu_abc" && name == "web_search"
+        ));
+        assert!(matches!(
+            &events[1],
+            ProviderEvent::ToolCall { index: 0, id: None, name: None, arguments: Some(fragment), provider_executed: true }
+                if fragment == r#"{"query":"effect 4"}"#
+        ));
+        assert!(matches!(
+            &events[2],
+            ProviderEvent::ToolCallFinal { index: 0, id: Some(id), name: Some(name), arguments, header: None, provider_executed: true }
+                if id == "srvtoolu_abc" && name == "web_search" && arguments == r#"{"query":"effect 4"}"#
+        ));
+        let expected_content = json!([{
+            "type": "web_search_result",
+            "url": "https://example.com",
+            "title": "Example",
+        }]);
+        assert!(matches!(
+            &events[3],
+            ProviderEvent::ToolResult { id, name, content, is_error: false, native: Some(native) }
+                if id == "srvtoolu_abc"
+                    && name == "web_search"
+                    && content.as_ref() == &expected_content
+                    && native.as_ref() == &json!({"blockType": "web_search_tool_result", "result": expected_content})
+        ));
+        assert!(matches!(&events[4], ProviderEvent::Text(text) if text == "Found it."));
+        assert!(
+            matches!(&events[5], ProviderEvent::Usage(usage) if usage.input_tokens == 5 && usage.output_tokens == 8)
+        );
+        assert!(
+            matches!(&events[6], ProviderEvent::Done { finish_reason: Some(reason) } if reason == "end_turn")
+        );
+    }
+
+    #[test]
+    fn stream_marks_server_tool_result_errors() {
+        let events = parse_stream_events(&[
+            r#"{"type":"message_start","message":{"usage":{"input_tokens":5}}}"#,
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","id":"srvtoolu_x","name":"web_search"}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"query\":\"q\"}"}}"#,
+            r#"{"type":"content_block_stop","index":0}"#,
+            r#"{"type":"content_block_start","index":1,"content_block":{"type":"web_search_tool_result","tool_use_id":"srvtoolu_x","content":{"type":"web_search_tool_result_error","error_code":"max_uses_exceeded"}}}"#,
+            r#"{"type":"content_block_stop","index":1}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}"#,
+            r#"{"type":"message_stop"}"#,
+        ])
+        .unwrap();
+        assert!(matches!(
+            events.iter().find(|event| matches!(event, ProviderEvent::ToolResult { .. })),
+            Some(ProviderEvent::ToolResult { id, name, is_error: true, content, .. })
+                if id == "srvtoolu_x"
+                    && name == "web_search"
+                    && content["type"] == "web_search_tool_result_error"
+        ));
+    }
+
+    #[test]
+    fn stream_rejects_malformed_server_tool_input() {
+        let error = parse_stream_events(&[
+            r#"{"type":"message_start","message":{"usage":{"input_tokens":5}}}"#,
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","id":"call_1","name":"web_search"}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"query\":\"partial"}}"#,
+            r#"{"type":"content_block_stop","index":0}"#,
+        ])
+        .unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                ProviderError::InvalidOutput { message, status: Some(200) }
+                    if message.contains(
+                        "Invalid JSON input for anthropic-messages tool call web_search"
+                    )
+            ),
+            "{error}"
+        );
+        assert!(!error.is_retryable());
+    }
+
+    #[test]
+    fn lowers_hosted_server_tools_round_trip() {
+        let config = test_config("anthropic", "claude-sonnet-4-6");
+        let messages = vec![
+            ChatMessage::user("Search for something."),
+            ChatMessage::assistant_tool_calls(
+                Some("Found it.".to_string()),
+                vec![
+                    ToolCall::function("srvtoolu.abc", "web_search", r#"{"query":"effect 4"}"#)
+                        .with_provider_executed(true)
+                        .with_hosted_result(Some(HostedToolResult {
+                            content: json!([{"url": "https://example.com"}]),
+                            is_error: false,
+                            native: None,
+                        })),
+                ],
+            ),
+            ChatMessage::user("Thanks."),
+        ];
+        let body = build_body(&RequestBody {
+            config: &config,
+            messages: &messages,
+            tools: &[],
+            temperature: 0.0,
+            effort: None,
+            max_tokens: DEFAULT_MAX_TOKENS,
+            native: None,
+            cache: CacheSetting::None,
+        })
+        .unwrap();
+        assert_eq!(
+            body["messages"][1],
+            json!({
+                "role": "assistant",
+                "content": [
+                    {"type": "server_tool_use", "id": "srvtoolu_abc", "name": "web_search", "input": {"query": "effect 4"}},
+                    {"type": "web_search_tool_result", "tool_use_id": "srvtoolu_abc", "content": [{"url": "https://example.com"}]},
+                    {"type": "text", "text": "Found it."},
+                ],
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_server_tool_round_trip_name() {
+        let config = test_config("anthropic", "claude-sonnet-4-6");
+        let messages = vec![ChatMessage::assistant_tool_calls(
+            None,
+            vec![
+                ToolCall::function("srvtoolu_abc", "future_server_tool", "{}")
+                    .with_provider_executed(true)
+                    .with_hosted_result(Some(HostedToolResult {
+                        content: json!({}),
+                        is_error: false,
+                        native: None,
+                    })),
+            ],
+        )];
+        let error = build_body(&RequestBody {
+            config: &config,
+            messages: &messages,
+            tools: &[],
+            temperature: 0.0,
+            effort: None,
+            max_tokens: DEFAULT_MAX_TOKENS,
+            native: None,
+            cache: CacheSetting::None,
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("future_server_tool"), "{error}");
+    }
+
+    #[test]
+    fn replays_compaction_blocks_and_requests_compaction_beta() {
+        let config = test_config("anthropic", "claude-opus-4-6");
+        for summary in [Some("Summary of the conversation".to_string()), None] {
+            let messages = vec![
+                ChatMessage::user("hello"),
+                ChatMessage::assistant("").with_compaction(Some(crate::ChatCompaction {
+                    provider: "anthropic".to_string(),
+                    text: summary.clone(),
+                })),
+                ChatMessage::user("continue"),
+            ];
+            let body = build_body(&RequestBody {
+                config: &config,
+                messages: &messages,
+                tools: &[],
+                temperature: 0.0,
+                effort: None,
+                max_tokens: DEFAULT_MAX_TOKENS,
+                native: None,
+                cache: CacheSetting::None,
+            })
+            .unwrap();
+            assert_eq!(
+                body["messages"][1],
+                json!({
+                    "role": "assistant",
+                    "content": [{"type": "compaction", "content": summary}],
+                })
+            );
+            let beta = headers(&config, &body, true, None)
+                .into_iter()
+                .find(|(name, _)| *name == "anthropic-beta")
+                .map(|(_, value)| value)
+                .unwrap();
+            assert!(
+                beta.split(',').any(|item| item == "compact-2026-01-12"),
+                "{beta}"
+            );
+        }
+        let wrong = vec![
+            ChatMessage::assistant("").with_compaction(Some(crate::ChatCompaction {
+                provider: "google".to_string(),
+                text: Some("summary".to_string()),
+            })),
+        ];
+        let error = build_body(&RequestBody {
+            config: &config,
+            messages: &wrong,
+            tools: &[],
+            temperature: 0.0,
+            effort: None,
+            max_tokens: DEFAULT_MAX_TOKENS,
+            native: None,
+            cache: CacheSetting::None,
+        })
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Compaction state must be replayed to its originating provider and API"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn stream_decodes_compaction_lifecycle() {
+        for summary in [Some("Summary of the conversation"), None] {
+            let delta = json!({"type": "content_block_delta", "index": 0, "delta": {"type": "compaction_delta", "content": summary}}).to_string();
+            let lines = [
+                r#"{"type":"message_start","message":{"usage":{"input_tokens":50000,"output_tokens":0}}}"#.to_string(),
+                r#"{"type":"content_block_start","index":0,"content_block":{"type":"compaction","content":null}}"#.to_string(),
+                delta,
+                r#"{"type":"content_block_stop","index":0}"#.to_string(),
+                r#"{"type":"message_delta","delta":{"stop_reason":"compaction"},"usage":{"input_tokens":1000,"output_tokens":5,"iterations":[{"type":"compaction","input_tokens":50000,"output_tokens":1000,"cache_read_input_tokens":10},{"type":"message","input_tokens":1000,"output_tokens":5}]}}"#.to_string(),
+                r#"{"type":"message_stop"}"#.to_string(),
+            ];
+            let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+            let events = parse_stream_events(&refs).unwrap();
+            assert!(matches!(
+                &events[0],
+                ProviderEvent::Compaction { provider, text }
+                    if provider == "anthropic" && text.as_deref() == summary
+            ));
+            assert!(
+                matches!(&events[1], ProviderEvent::Usage(usage) if usage.input_tokens == 51010 && usage.output_tokens == 1005 && usage.total_tokens == 52015)
+            );
+            assert!(
+                matches!(&events[2], ProviderEvent::Done { finish_reason: Some(reason) } if reason == "compaction")
+            );
+        }
+    }
+
+    #[test]
+    fn stream_rejects_malformed_compaction_lifecycle() {
+        let invalid_start = parse_stream_events(&[
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"compaction","content":42}}"#,
+        ])
+        .unwrap_err();
+        assert!(
+            matches!(
+                &invalid_start,
+                ProviderError::InvalidOutput { message, status: Some(200) }
+                    if message.contains("Invalid anthropic/messages stream event")
+            ),
+            "{invalid_start}"
+        );
+        assert!(!invalid_start.is_retryable());
+
+        let missing_start = parse_stream_events(&[
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"compaction_delta","content":"no start"}}"#,
+        ])
+        .unwrap_err();
+        assert!(
+            matches!(
+                &missing_start,
+                ProviderError::InvalidOutput { message, status: Some(200) }
+                    if message.contains("Compaction delta is missing its block or content")
+            ),
+            "{missing_start}"
+        );
+        assert!(!missing_start.is_retryable());
+
+        let incomplete = parse_stream_events(&[
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"compaction","content":null}}"#,
+            r#"{"type":"message_stop"}"#,
+        ])
+        .unwrap_err();
+        assert!(
+            matches!(
+                &incomplete,
+                ProviderError::InvalidOutput { message, status: Some(200) }
+                    if message.contains("Response ended with an incomplete compaction block")
+            ),
+            "{incomplete}"
+        );
+        assert!(!incomplete.is_retryable());
     }
 }

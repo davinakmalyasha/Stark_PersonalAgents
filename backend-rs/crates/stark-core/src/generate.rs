@@ -104,6 +104,7 @@ impl GenerateError {
             ProviderError::Request(_)
             | ProviderError::Transport(_)
             | ProviderError::Stream { .. }
+            | ProviderError::InvalidOutput { .. }
             | ProviderError::Json(_) => "provider",
         }
     }

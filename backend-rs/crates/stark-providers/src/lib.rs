@@ -457,6 +457,12 @@ pub struct ToolCall {
     /// `thoughtSignature`). Never serialized on provider tool-call wire shapes.
     #[serde(skip)]
     pub native: Option<NativeContent>,
+    /// True when the provider executed this tool (Anthropic server tools).
+    #[serde(skip)]
+    pub provider_executed: bool,
+    /// Result returned by a provider-executed tool.
+    #[serde(skip)]
+    pub hosted_result: Option<Box<HostedToolResult>>,
 }
 
 impl ToolCall {
@@ -474,6 +480,8 @@ impl ToolCall {
             },
             custom_header: None,
             native: None,
+            provider_executed: false,
+            hosted_result: None,
         }
     }
 
@@ -484,6 +492,16 @@ impl ToolCall {
 
     pub fn with_native(mut self, native: Option<NativeContent>) -> Self {
         self.native = native;
+        self
+    }
+
+    pub fn with_provider_executed(mut self, provider_executed: bool) -> Self {
+        self.provider_executed = provider_executed;
+        self
+    }
+
+    pub fn with_hosted_result(mut self, hosted_result: Option<HostedToolResult>) -> Self {
+        self.hosted_result = hosted_result.map(Box::new);
         self
     }
 }
@@ -673,6 +691,26 @@ impl NativeContent {
 /// part is scoped to the current route by [`ReasoningPart::can_replay`].
 pub type NativeMetadata = Map<String, Value>;
 
+/// Provider-generated compaction checkpoint part (upstream `CompactionPart`
+/// summary variant). Emitted by native in-band compaction protocols such as
+/// Anthropic Messages and replayed only to the originating provider/API.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChatCompaction {
+    pub provider: String,
+    pub text: Option<String>,
+}
+
+/// Result payload of a provider-executed (hosted) tool such as Anthropic
+/// `web_search_tool_result`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HostedToolResult {
+    pub content: Value,
+    pub is_error: bool,
+    /// Irreducible replay metadata (upstream `ToolResultPart.native`, e.g.
+    /// Anthropic `{blockType, result}`).
+    pub native: Option<Value>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct ChatMessage {
     pub role: String,
@@ -691,6 +729,9 @@ pub struct ChatMessage {
     /// (e.g. Gemini visible-text `thoughtSignature`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_native: Option<NativeContent>,
+    /// Native in-band compaction checkpoint part on an assistant message.
+    #[serde(skip)]
+    pub compaction: Option<Box<ChatCompaction>>,
 }
 
 impl Serialize for ChatMessage {
@@ -781,6 +822,7 @@ impl ChatMessage {
             images: Vec::new(),
             reasoning: Vec::new(),
             text_native: None,
+            compaction: None,
         }
     }
 
@@ -794,6 +836,7 @@ impl ChatMessage {
             images: Vec::new(),
             reasoning: Vec::new(),
             text_native: None,
+            compaction: None,
         }
     }
 
@@ -807,6 +850,7 @@ impl ChatMessage {
             images: Vec::new(),
             reasoning: Vec::new(),
             text_native: None,
+            compaction: None,
         }
     }
 
@@ -820,6 +864,7 @@ impl ChatMessage {
             images,
             reasoning: Vec::new(),
             text_native: None,
+            compaction: None,
         }
     }
 
@@ -830,6 +875,11 @@ impl ChatMessage {
 
     pub fn with_text_native(mut self, native: Option<NativeContent>) -> Self {
         self.text_native = native;
+        self
+    }
+
+    pub fn with_compaction(mut self, compaction: Option<ChatCompaction>) -> Self {
+        self.compaction = compaction.map(Box::new);
         self
     }
 }
@@ -941,6 +991,7 @@ pub enum ProviderEvent {
         id: Option<String>,
         name: Option<String>,
         arguments: Option<String>,
+        provider_executed: bool,
     },
     /// Attaches flat native metadata to the accumulated tool call at `index`
     /// (upstream `tool-call` native; canonical `session.tool.called` carries it).
@@ -963,6 +1014,21 @@ pub enum ProviderEvent {
         name: Option<String>,
         arguments: String,
         header: Option<String>,
+        provider_executed: bool,
+    },
+    /// Complete provider-executed (hosted) tool result emitted inside the
+    /// stream (Anthropic server tool result blocks).
+    ToolResult {
+        id: String,
+        name: String,
+        content: Box<Value>,
+        is_error: bool,
+        native: Option<Box<Value>>,
+    },
+    /// Native in-band compaction checkpoint block (Anthropic compaction).
+    Compaction {
+        provider: String,
+        text: Option<String>,
     },
     Usage(Usage),
     Done {
@@ -999,6 +1065,14 @@ pub enum ProviderError {
     /// as its own typed error so the turn can record guidance before retrying.
     #[error("stream disconnected before completion: {0}")]
     ContentFilter(String),
+    /// The provider stream violated its protocol or carried malformed tool
+    /// input (upstream `AIError.InvalidOutput`). Terminal: retrying the same
+    /// response cannot fix it.
+    #[error("{message}")]
+    InvalidOutput {
+        message: String,
+        status: Option<u16>,
+    },
     #[error("provider returned invalid JSON: {0}")]
     Json(#[from] serde_json::Error),
 }
@@ -1026,6 +1100,7 @@ impl ProviderError {
             | Self::Transport(_)
             | Self::Stream { .. }
             | Self::ContentFilter(_) => true,
+            Self::InvalidOutput { .. } => false,
             Self::HttpStatus { status, .. } => {
                 matches!(status, 408 | 425 | 429 | 500 | 502 | 503 | 504 | 529)
             }
@@ -2230,6 +2305,7 @@ fn freeform_stream(
                         id,
                         name,
                         arguments: Some(arguments),
+                        provider_executed: false,
                     };
                 }
                 ProviderEvent::Done { finish_reason } => {
@@ -2240,6 +2316,7 @@ fn freeform_stream(
                                 id: None,
                                 name: None,
                                 arguments: Some(freeform_stream_close().to_string()),
+                                provider_executed: false,
                             };
                             let custom = name.as_deref().and_then(|name| customs.get(name));
                             let (arguments, header) = match custom {
@@ -2254,6 +2331,7 @@ fn freeform_stream(
                                 name,
                                 arguments,
                                 header,
+                                provider_executed: false,
                             };
                         }
                     }
@@ -3207,6 +3285,7 @@ impl Provider {
         let gemini_base_body = (protocol == ProviderProtocol::Gemini).then(|| body.clone());
         let gemini_max_output = max_output;
         let idle = stream_idle_timeout();
+        let anthropic_provider = config.mode.clone();
         let stream: EventStream = if protocol == ProviderProtocol::BedrockConverse {
             let mut body_stream = response.bytes_stream();
             let mut decoder = bedrock::EventStreamDecoder::default();
@@ -3347,7 +3426,8 @@ impl Provider {
             Box::pin(async_stream::try_stream! {
                 let mut events = Box::pin(events);
                 let mut saw_done = false;
-                let mut anthropic_parser = anthropic::AnthropicStreamParser::default();
+                let mut anthropic_parser =
+                    anthropic::AnthropicStreamParser::new(anthropic_provider.clone());
                 let mut responses_parser = responses::ResponsesStreamParser::default();
                 loop {
                     // A stalled connection must surface as an error, not a hang.
@@ -3682,6 +3762,7 @@ pub fn parse_sse_data(data: &str) -> Result<Vec<ProviderEvent>, ProviderError> {
                     id,
                     name,
                     arguments,
+                    provider_executed: false,
                 });
             }
         }
@@ -3915,7 +3996,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             &events[0],
-            ProviderEvent::ToolCall { index: 0, id: Some(id), name: Some(name), .. }
+            ProviderEvent::ToolCall { index: 0, id: Some(id), name: Some(name), ..}
             if id == "c1" && name == "read_file"
         ));
     }
@@ -4889,25 +4970,25 @@ x"
         let first = stream.next().await.unwrap().unwrap();
         assert!(matches!(
             first,
-            ProviderEvent::ToolCall { index: 0, arguments: Some(arguments), .. }
+            ProviderEvent::ToolCall { index: 0, arguments: Some(arguments), ..}
                 if arguments == "{\"code\":\"let "
         ));
         let second = stream.next().await.unwrap().unwrap();
         assert!(matches!(
             second,
-            ProviderEvent::ToolCall { index: 0, arguments: Some(arguments), .. }
+            ProviderEvent::ToolCall { index: 0, arguments: Some(arguments), ..}
                 if arguments == "x = 1"
         ));
         let close = stream.next().await.unwrap().unwrap();
         assert!(matches!(
             close,
-            ProviderEvent::ToolCall { index: 0, arguments: Some(arguments), .. }
+            ProviderEvent::ToolCall { index: 0, arguments: Some(arguments), ..}
                 if arguments == "\"}"
         ));
         let final_call = stream.next().await.unwrap().unwrap();
         assert!(matches!(
             final_call,
-            ProviderEvent::ToolCallFinal { index: 0, arguments, header: None, .. }
+            ProviderEvent::ToolCallFinal { index: 0, arguments, header: None, ..}
                 if arguments == r#"{"code":"let x = 1"}"#
         ));
         assert!(matches!(

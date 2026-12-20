@@ -11120,6 +11120,8 @@ async fn session_import_handler(
                                                 metadata_key: None,
                                             }
                                         }),
+                                        provider_executed: false,
+                                        hosted_result: None,
                                     },
                                     metadata: None,
                                 })
@@ -27053,6 +27055,8 @@ mod tests {
                         model: Some("gemini-3-pro".to_string()),
                         metadata_key: Some("google".to_string()),
                     }),
+                    provider_executed: false,
+                    hosted_result: None,
                 },
                 metadata: None,
             })
@@ -32120,6 +32124,8 @@ mod history_projection_tests {
                     custom_header: None,
 
                     native: None,
+                    provider_executed: false,
+                    hosted_result: None,
                 },
                 metadata: None,
             })

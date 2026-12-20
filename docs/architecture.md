@@ -265,10 +265,18 @@ allocated in tools -> system -> messages order (last tool, system boundaries,
 conversation tail), and Bedrock emits positional `cachePoint` markers for
 cache-capable Claude model ids; both cap at four breakpoints and carry the
 request TTL resolved from model `settings.cache.ttl` (variants cannot change
-it). Explicit per-part cache hints, hosted server tools, compaction blocks and
-mid-conversation tool updates remain unrepresented. Its stream parser maps
-text/thinking/tool deltas, merged usage, signatures/redacted thinking, error
-frames, and stop reasons into Stark's canonical provider events. Responses
+it). Explicit per-part cache hints and mid-conversation tool updates remain
+unrepresented. Hosted server tools round-trip inline in assistant messages
+(`server_tool_use`, typed `web_search_tool_result` / `code_execution_tool_result`
+/ `web_fetch_tool_result` blocks with their native `{blockType, result}`
+payload, provider-executed markers, and terminal `provider.invalid-output`
+malformed-input errors), are never dispatched locally by the core loop, and
+persist inside rollout
+function-call records for replay; in-band compaction blocks replay only to
+their originating provider with the `compact-2026-01-12` beta. Its stream
+parser maps text/thinking/tool deltas, server-tool results, compaction
+checkpoints, merged usage, signatures/redacted thinking, error frames, and
+stop reasons into Stark's canonical provider events. Responses
 lowering uses developer messages for system text,
 assistant/function_call/custom_tool_call items and
 function_call_output/custom_tool_call_output results, `strict:false` function

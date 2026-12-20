@@ -14,7 +14,9 @@
 //! transcript (upstream drops unran calls on a cut tail instead).
 
 use serde_json::Value;
-use stark_providers::{ChatMessage, ImagePart, NativeContent, ReasoningPart, ToolCall};
+use stark_providers::{
+    ChatMessage, HostedToolResult, ImagePart, NativeContent, ReasoningPart, ToolCall,
+};
 use stark_store::rollout::{
     EventMsgPayload, ResponseItemPayload, RolloutItem, RolloutLine, TokenUsagePayload,
 };
@@ -109,6 +111,10 @@ pub struct Call {
     pub is_error: bool,
     pub header: Option<String>,
     pub native: Option<NativeContent>,
+    /// True when the provider executed this call (hosted/server tools).
+    pub provider_executed: bool,
+    /// Provider-executed result replayed inline in the assistant message.
+    pub hosted_result: Option<Box<HostedToolResult>>,
 }
 
 /// Converts provider-native part state to its rollout representation.
@@ -737,6 +743,8 @@ pub fn entries_from_rollout(lines: &[RolloutLine]) -> Vec<Entry> {
                         arguments,
                         custom_header,
                         native,
+                        provider_executed,
+                        hosted_result,
                         ..
                     } => {
                         let needs_new = !assistant_open
@@ -773,6 +781,14 @@ pub fn entries_from_rollout(lines: &[RolloutLine]) -> Vec<Entry> {
                                 is_error: false,
                                 header: custom_header.clone(),
                                 native: native.as_ref().map(native_content),
+                                provider_executed: *provider_executed,
+                                hosted_result: hosted_result.as_ref().map(|result| {
+                                    Box::new(HostedToolResult {
+                                        content: result.content.clone(),
+                                        is_error: result.is_error,
+                                        native: result.native.clone(),
+                                    })
+                                }),
                             });
                         }
                     }
@@ -876,6 +892,8 @@ fn entry_from_value(value: &Value, seq: i64, tail_index: usize) -> Option<Entry>
                             is_error: false,
                             header: None,
                             native: None,
+                            provider_executed: false,
+                            hosted_result: None,
                         });
                     }
                 }
@@ -923,6 +941,8 @@ fn entry_from_value(value: &Value, seq: i64, tail_index: usize) -> Option<Entry>
                             .unwrap_or(false),
                         header: None,
                         native: None,
+                        provider_executed: false,
+                        hosted_result: None,
                     }],
                     tokens: None,
                     model: None,
@@ -1324,6 +1344,8 @@ pub fn to_llm_messages(entries: &[Entry]) -> Vec<ChatMessage> {
                         ToolCall::function(call.id.clone(), call.name.clone(), call.input.clone())
                             .with_custom_header(call.header.as_deref())
                             .with_native(call.native.clone())
+                            .with_provider_executed(call.provider_executed)
+                            .with_hosted_result(call.hosted_result.as_deref().cloned())
                     })
                     .collect();
                 if defined.is_empty() {
@@ -1342,6 +1364,9 @@ pub fn to_llm_messages(entries: &[Entry]) -> Vec<ChatMessage> {
                         .with_text_native(text_native.clone()),
                     );
                     for call in calls {
+                        if call.provider_executed {
+                            continue;
+                        }
                         if let Some(output) = &call.output {
                             out.push(ChatMessage::tool(call.id.clone(), output.clone()));
                         }
@@ -1378,6 +1403,9 @@ pub fn to_llm_messages(entries: &[Entry]) -> Vec<ChatMessage> {
     for message in &out.clone() {
         if let Some(calls) = &message.tool_calls {
             for call in calls {
+                if call.provider_executed {
+                    continue;
+                }
                 if !answered.contains(&call.id) && !missing.contains(&call.id) {
                     missing.push(call.id.clone());
                 }
@@ -1458,6 +1486,8 @@ mod tests {
                 custom_header: None,
 
                 native: None,
+                provider_executed: false,
+                hosted_result: None,
             },
             metadata: None,
         })
@@ -1601,6 +1631,8 @@ mod tests {
                     model: Some("gemini-3-pro".to_string()),
                     metadata_key: Some("google".to_string()),
                 }),
+                provider_executed: false,
+                hosted_result: None,
             },
             metadata: None,
         });

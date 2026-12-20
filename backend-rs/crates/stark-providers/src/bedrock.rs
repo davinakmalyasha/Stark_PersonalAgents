@@ -2084,6 +2084,7 @@ impl BedrockStreamParser {
             id: Some(id),
             name: Some(name),
             arguments: None,
+            provider_executed: false,
         }])
     }
 
@@ -2215,6 +2216,7 @@ impl BedrockStreamParser {
                 id: None,
                 name: None,
                 arguments: Some(input.to_string()),
+                provider_executed: false,
             });
             return Ok(events);
         }
@@ -2261,6 +2263,7 @@ impl BedrockStreamParser {
                     name: Some(name),
                     arguments,
                     header: None,
+                    provider_executed: false,
                 });
             }
         }
@@ -2672,6 +2675,8 @@ mod tests {
                         },
                         custom_header: None,
                         native: None,
+                        provider_executed: false,
+                        hosted_result: None,
                     },
                     ToolCall::function("tool_2", "lookup", "{}"),
                 ],
@@ -3269,6 +3274,7 @@ mod tests {
                 }],
                 reasoning: Vec::new(),
                 text_native: None,
+                compaction: None,
             },
         ];
         let body = build(&claude, &messages, &[], None, None, None).unwrap();
@@ -3304,6 +3310,7 @@ mod tests {
                 }],
                 reasoning: Vec::new(),
                 text_native: None,
+                compaction: None,
             },
             ChatMessage {
                 role: "tool".to_string(),
@@ -3317,6 +3324,7 @@ mod tests {
                 }],
                 reasoning: Vec::new(),
                 text_native: None,
+                compaction: None,
             },
         ];
         let body = build(&gpt, &messages, &[], None, None, None).unwrap();
@@ -3527,26 +3535,30 @@ mod tests {
                     index: 0,
                     id: Some("tool_1".to_string()),
                     name: Some("lookup".to_string()),
-                    arguments: None
+                    arguments: None,
+                    provider_executed: false,
                 },
                 ProviderEvent::ToolCall {
                     index: 0,
                     id: None,
                     name: None,
-                    arguments: Some("{\"query\"".to_string())
+                    arguments: Some("{\"query\"".to_string()),
+                    provider_executed: false,
                 },
                 ProviderEvent::ToolCall {
                     index: 0,
                     id: None,
                     name: None,
-                    arguments: Some(":\"weather\"}".to_string())
+                    arguments: Some(":\"weather\"}".to_string()),
+                    provider_executed: false,
                 },
                 ProviderEvent::ToolCallFinal {
                     index: 0,
                     id: Some("tool_1".to_string()),
                     name: Some("lookup".to_string()),
                     arguments: "{\"query\":\"weather\"}".to_string(),
-                    header: None
+                    header: None,
+                    provider_executed: false,
                 },
                 ProviderEvent::Done {
                     finish_reason: Some("tool-calls".to_string())
@@ -3569,7 +3581,7 @@ mod tests {
         assert!(error.is_none());
         assert!(events.iter().any(|event| matches!(
             event,
-            ProviderEvent::ToolCallFinal { arguments, .. } if arguments == "{}"
+            ProviderEvent::ToolCallFinal { arguments, ..} if arguments == "{}"
         )));
     }
 

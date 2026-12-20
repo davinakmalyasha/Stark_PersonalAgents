@@ -67,6 +67,21 @@ pub struct ReasoningSummary {
     pub text: String,
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Result payload of a provider-executed (hosted) tool persisted on its call
+/// (upstream `ToolResultPart` inline in the assistant message).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HostedToolResultPayload {
+    pub content: Value,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_error: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native: Option<Value>,
+}
+
 /// Scoped provider-native replay state for a non-reasoning assistant part
 /// (visible text or one tool call).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -133,6 +148,12 @@ pub enum ResponseItemPayload {
         /// Native replay state for this call (e.g. Gemini thoughtSignature).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         native: Option<ProviderNativePayload>,
+        /// True when the provider executed this call (hosted/server tools).
+        #[serde(default, skip_serializing_if = "is_false")]
+        provider_executed: bool,
+        /// Provider-executed result stored inline for faithful replay.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hosted_result: Option<Box<HostedToolResultPayload>>,
     },
     FunctionCallOutput {
         call_id: String,

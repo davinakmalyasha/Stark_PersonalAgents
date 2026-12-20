@@ -772,6 +772,7 @@ impl GeminiStreamParser {
                         id: Some(id),
                         name: Some(name),
                         arguments: Some(js_json(&args)),
+                        provider_executed: false,
                     });
                     if let Some(signature) = signature {
                         events.push(ProviderEvent::ToolCallMeta {
@@ -1325,6 +1326,7 @@ mod tests {
                 id: Some(id),
                 name: Some(name),
                 arguments: Some(arguments),
+                provider_executed: false,
             } if id == "call_1" && name == "read" && arguments == "{\"path\":\"a.txt\"}"
         ));
         assert!(matches!(
@@ -1535,6 +1537,7 @@ mod tests {
                     id: Some("provider_call".to_string()),
                     name: Some("lookup".to_string()),
                     arguments: Some("{\"query\":\"weather\"}".to_string()),
+                    provider_executed: false,
                 },
                 ProviderEvent::ToolCallMeta {
                     index: 0,
@@ -2138,6 +2141,7 @@ mod tests {
             images,
             reasoning: Vec::new(),
             text_native: None,
+            compaction: None,
         }
     }
 

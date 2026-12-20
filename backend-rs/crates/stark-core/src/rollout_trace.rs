@@ -190,6 +190,8 @@ pub async fn record_function_call(
     arguments: &str,
     custom_header: Option<&str>,
     native: Option<&stark_providers::NativeContent>,
+    provider_executed: bool,
+    hosted_result: Option<&stark_providers::HostedToolResult>,
 ) -> u64 {
     record(
         store,
@@ -203,6 +205,14 @@ pub async fn record_function_call(
                 arguments: arguments.to_string(),
                 custom_header: custom_header.map(str::to_string),
                 native: native.and_then(crate::history::native_payload),
+                provider_executed,
+                hosted_result: hosted_result.map(|result| {
+                    Box::new(stark_store::rollout::HostedToolResultPayload {
+                        content: result.content.clone(),
+                        is_error: result.is_error,
+                        native: result.native.clone(),
+                    })
+                }),
             },
             metadata: None,
         },
@@ -732,6 +742,8 @@ mod tests {
                     custom_header: None,
 
                     native: None,
+                    provider_executed: false,
+                    hosted_result: None,
                 },
                 metadata: None,
             },
@@ -771,6 +783,8 @@ mod tests {
                     custom_header: None,
 
                     native: None,
+                    provider_executed: false,
+                    hosted_result: None,
                 },
                 metadata: None,
             },
@@ -804,6 +818,8 @@ mod tests {
                     custom_header: None,
 
                     native: None,
+                    provider_executed: false,
+                    hosted_result: None,
                 },
                 metadata: None,
             },

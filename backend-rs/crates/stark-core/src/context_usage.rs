@@ -1670,6 +1670,8 @@ mod tests {
                         is_error: false,
                         header: None,
                         native: None,
+                        provider_executed: false,
+                        hosted_result: None,
                     }],
                     reasoning: Vec::new(),
                     text_native: None,

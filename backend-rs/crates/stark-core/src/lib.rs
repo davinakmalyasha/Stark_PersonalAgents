@@ -10,8 +10,9 @@ use futures_util::StreamExt;
 use serde_json::{Value, json};
 use stark_contract::{AppState, RunInput, ServerEvent};
 use stark_providers::{
-    ChatMessage, EventStream, ImagePart, NativeContent, Provider, ProviderConfig, ProviderError,
-    ProviderEvent, ProviderSession, ReasoningPart, ToolCall, pricing_for,
+    ChatCompaction, ChatMessage, EventStream, HostedToolResult, ImagePart, NativeContent, Provider,
+    ProviderConfig, ProviderError, ProviderEvent, ProviderSession, ReasoningPart, ToolCall,
+    pricing_for,
 };
 use stark_store::{AgentStore, ChatStore, StoreError};
 use stark_tools::{Checkpoint, QuestionBroker, ToolContext, ToolOutcome};
@@ -563,6 +564,13 @@ fn provider_session_error(error: &ProviderError) -> Value {
             status: None,
             response_body: None,
             retry_after_ms: retry_ms(retry_after),
+        },
+        ProviderError::InvalidOutput { message, status } => CompactionErrorPayload {
+            ty: "provider.invalid-output".to_string(),
+            message: message.clone(),
+            status: *status,
+            response_body: None,
+            retry_after_ms: None,
         },
         ProviderError::ContentFilter(message) => CompactionErrorPayload {
             ty: "provider.content-filter".to_string(),
@@ -3101,7 +3109,7 @@ async fn run_agent_inner(
         }
         // Upstream `stepLimitReached`: this sampling attempt is the
         // agent's last allowed step.
-        let last_step = step_limit.is_some_and(|limit| step + 1 >= limit);
+        let mut last_step = step_limit.is_some_and(|limit| step + 1 >= limit);
         // todowrite is opt-in-only upstream (the `todo` flag registers it).
         if !stark_config::flags::enabled("todo") {
             tool_specs.retain(|spec| spec["function"]["name"] != "todowrite");
@@ -3373,6 +3381,7 @@ async fn run_agent_inner(
         let mut text = String::new();
         let mut reasoning = String::new();
         let mut calls: BTreeMap<usize, PartialCall> = BTreeMap::new();
+        let mut step_compaction: Box<Option<ChatCompaction>> = Box::new(None);
         let mut finish_reason: Option<String> = None;
         let mut retry_after_compaction = false;
         // True once the provider reported finish_reason/[DONE]. The stream is
@@ -3622,6 +3631,7 @@ async fn run_agent_inner(
                     name,
                     arguments,
                     header,
+                    provider_executed,
                 }) => {
                     timing.record_first_token();
                     if !step_first_token {
@@ -3642,6 +3652,9 @@ async fn run_agent_inner(
                     call.arguments = arguments;
                     if header.is_some() {
                         call.custom_header = header;
+                    }
+                    if provider_executed {
+                        call.provider_executed = true;
                     }
                     ctx.canonical_tool_input_fragment(
                         &step_message_id,
@@ -3671,6 +3684,7 @@ async fn run_agent_inner(
                     id,
                     name,
                     arguments,
+                    provider_executed,
                 }) => {
                     timing.record_first_token();
                     if !step_first_token {
@@ -3692,6 +3706,9 @@ async fn run_agent_inner(
                     if let Some(arguments) = &fragment {
                         call.arguments.push_str(arguments);
                     }
+                    if provider_executed {
+                        call.provider_executed = true;
+                    }
                     ctx.canonical_tool_input_fragment(
                         &step_message_id,
                         index,
@@ -3701,6 +3718,23 @@ async fn run_agent_inner(
                         &call.name,
                         fragment.as_deref(),
                     );
+                }
+                Ok(ProviderEvent::ToolResult {
+                    id,
+                    name,
+                    content,
+                    is_error,
+                    native,
+                }) => attach_hosted_tool_result(
+                    &mut calls,
+                    id,
+                    name,
+                    *content,
+                    is_error,
+                    native.map(|native| *native),
+                ),
+                Ok(ProviderEvent::Compaction { provider, text }) => {
+                    *step_compaction = Some(ChatCompaction { provider, text });
                 }
                 Ok(ProviderEvent::Done {
                     finish_reason: reason,
@@ -4085,11 +4119,13 @@ async fn run_agent_inner(
                     &mut step_ended_emitted,
                 );
             }
-            if !final_text.is_empty() || !reasoning_parts.is_empty() {
+            let step_compaction = step_compaction.take();
+            if !final_text.is_empty() || !reasoning_parts.is_empty() || step_compaction.is_some() {
                 messages.push(
                     ChatMessage::assistant(&final_text)
                         .with_reasoning(reasoning_parts)
-                        .with_text_native(text_native),
+                        .with_text_native(text_native)
+                        .with_compaction(step_compaction),
                 );
             }
             // Idle boundary (upstream drain): steers take priority; otherwise
@@ -4254,6 +4290,8 @@ async fn run_agent_inner(
                 )
                 .with_custom_header(call.custom_header.as_deref())
                 .with_native(call_native)
+                .with_provider_executed(call.provider_executed)
+                .with_hosted_result(call.hosted_result.map(|result| *result))
             })
             .collect();
         // Parse arguments once, before any batch planning or dispatch. A
@@ -4406,7 +4444,8 @@ async fn run_agent_inner(
                     tool_calls.clone(),
                 )
                 .with_reasoning(reasoning_parts.clone())
-                .with_text_native(text_native.clone()),
+                .with_text_native(text_native.clone())
+                .with_compaction((*step_compaction).clone()),
             );
         }
         for call in &tool_calls {
@@ -4421,6 +4460,8 @@ async fn run_agent_inner(
                     &call.function.arguments,
                     call.custom_header.as_deref(),
                     call.native.as_ref(),
+                    call.provider_executed,
+                    call.hosted_result.as_deref(),
                 )
                 .await as i64;
             }
@@ -4437,6 +4478,14 @@ async fn run_agent_inner(
         }
 
         let mut assistant_blocks = Vec::new();
+        let step_compaction = step_compaction.take();
+        if let Some(compaction) = &step_compaction {
+            assistant_blocks.push(json!({
+                "type": "compaction",
+                "provider": compaction.provider,
+                "text": compaction.text,
+            }));
+        }
         if !assistant_text.is_empty() {
             assistant_blocks.push(json!({"type": "text", "text": assistant_text}));
         }
@@ -4468,6 +4517,16 @@ async fn run_agent_inner(
             )
             .await;
 
+        // Provider-executed calls settle from streamed results; they never
+        // run local tools. Publish the same canonical tool events the
+        // upstream stream publisher emits and finish hosted-only turns.
+        emit_hosted_tool_events(&ctx, &step_message_id, &tool_calls, &parsed_arguments);
+        if tool_calls.iter().all(|call| call.provider_executed) {
+            // Hosted-only steps finish the turn like a last step: no local
+            // tool continuation is pending.
+            last_step = true;
+        }
+
         // A response cut by the output limit must never execute its tool
         // calls: the arguments are a partial payload (this silently truncated
         // a heredoc once). Answer every call id with a clear retry
@@ -4475,6 +4534,9 @@ async fn run_agent_inner(
         if !tool_calls.is_empty() && is_length_finish(finish_reason.as_deref()) {
             let notice = "[ERROR] Your response hit the output token limit mid-tool-call, so nothing was executed. Retry with a smaller payload: split large files or heredocs into several write/edit/append calls.";
             for call in &tool_calls {
+                if call.provider_executed {
+                    continue;
+                }
                 messages.push(ChatMessage::tool(&call.id, notice));
                 entry_add_output(&mut entries, &call.id, notice, true);
                 let _ = ctx
@@ -4515,6 +4577,7 @@ async fn run_agent_inner(
         // long-running work stay sequential.
         let parallel_batch = !last_step
             && tool_calls.len() > 1
+            && !tool_calls.iter().any(|call| call.provider_executed)
             && parsed_arguments.iter().all(|args| args.is_ok())
             && tool_calls
                 .iter()
@@ -4582,6 +4645,9 @@ async fn run_agent_inner(
         }
 
         for (call_index, call) in tool_calls.into_iter().enumerate() {
+            if call.provider_executed {
+                continue;
+            }
             // Stamp upstream Tool.Context messageID/id for permission
             // `source` attribution on every gated call in this step.
             ctx.message_id = Some(step_message_id.clone());
@@ -5135,6 +5201,58 @@ async fn run_agent_inner(
 /// Plan-review approval (replaces the exit_plan_mode tool): when an
 /// ask_user_question result carries [PLAN APPROVED], flip the chat from plan
 /// to build mode. Rejection keeps plan mode; the model presents again.
+fn emit_hosted_tool_events(
+    ctx: &RunContext,
+    message_id: &str,
+    tool_calls: &[ToolCall],
+    parsed_arguments: &[Result<Value, String>],
+) {
+    for (call, arguments) in tool_calls.iter().zip(parsed_arguments) {
+        if !call.provider_executed {
+            continue;
+        }
+        let args = arguments.clone().unwrap_or_else(|_| json!({}));
+        let mut called = json!({
+            "sessionID": ctx.chat_id,
+            "assistantMessageID": message_id,
+            "id": &call.id,
+            "input": canonical_tool_input_value(&args),
+            "executed": true,
+        });
+        if let Some(native) = call.native.as_ref().and_then(|part| part.native.as_ref()) {
+            called["native"] = native.clone();
+        }
+        ctx.emit("session.tool.called", called);
+        let Some(result) = &call.hosted_result else {
+            continue;
+        };
+        let text = serde_json::to_string(&result.content).unwrap_or_else(|_| "null".to_string());
+        if result.is_error {
+            ctx.emit(
+                "session.tool.failed",
+                json!({
+                    "sessionID": ctx.chat_id,
+                    "assistantMessageID": message_id,
+                    "id": &call.id,
+                    "error": {"type": "tool.execution", "message": text},
+                    "executed": true,
+                }),
+            );
+        } else {
+            ctx.emit(
+                "session.tool.success",
+                json!({
+                    "sessionID": ctx.chat_id,
+                    "assistantMessageID": message_id,
+                    "id": &call.id,
+                    "content": [{"type": "text", "text": text}],
+                    "executed": true,
+                }),
+            );
+        }
+    }
+}
+
 async fn maybe_flip_plan_mode(ctx: &RunContext, mode: &str, outcome: &ToolOutcome) {
     if mode == "plan" && !outcome.is_error && outcome.content.contains("[PLAN APPROVED]") {
         let _ = ctx.store.set_chat_mode(&ctx.chat_id, "build").await;
@@ -5320,6 +5438,13 @@ fn idle_error_for(error: &RunError) -> stark_store::rollout::CompactionErrorPayl
             None,
             None,
             retry_after.map(|retry| retry.remaining().as_millis() as u64),
+        ),
+        RunError::Provider(ProviderError::InvalidOutput { message, status }) => payload(
+            "provider.invalid-output",
+            message.clone(),
+            *status,
+            None,
+            None,
         ),
         RunError::Provider(ProviderError::ContentFilter(_)) => payload(
             "provider.content-filter",
@@ -6055,6 +6180,8 @@ fn entry_add_call(
             is_error: false,
             header: call.custom_header.clone(),
             native: call.native.clone(),
+            provider_executed: call.provider_executed,
+            hosted_result: call.hosted_result.clone(),
         });
     }
 }
@@ -6583,6 +6710,47 @@ struct PartialCall {
     arguments: String,
     custom_header: Option<String>,
     native: Option<Value>,
+    provider_executed: bool,
+    hosted_result: Option<Box<HostedToolResult>>,
+}
+
+fn attach_hosted_tool_result(
+    calls: &mut BTreeMap<usize, PartialCall>,
+    id: String,
+    name: String,
+    content: Value,
+    is_error: bool,
+    native: Option<Value>,
+) {
+    let hosted_result = Box::new(HostedToolResult {
+        content,
+        is_error,
+        native,
+    });
+    if let Some(call) = calls
+        .values_mut()
+        .find(|call| call.id.as_deref() == Some(id.as_str()))
+    {
+        call.provider_executed = true;
+        if call.name.is_none() {
+            call.name = Some(name);
+        }
+        call.hosted_result = Some(hosted_result);
+        return;
+    }
+    let index = calls.keys().next_back().copied().unwrap_or(0) + 1;
+    calls.insert(
+        index,
+        PartialCall {
+            id: Some(id),
+            name: Some(name),
+            arguments: "{}".to_string(),
+            custom_header: None,
+            native: None,
+            provider_executed: true,
+            hosted_result: Some(hosted_result),
+        },
+    );
 }
 
 async fn finish_aborted(
@@ -7281,6 +7449,28 @@ mod tests {
         assert!(!announces_tool_calls(Some("end_turn")));
         assert!(is_length_finish(Some("max_tokens")));
         assert!(is_length_finish(Some("max_output_tokens")));
+    }
+
+    #[test]
+    fn invalid_provider_output_is_terminal_and_mapped() {
+        let error = ProviderError::InvalidOutput {
+            message: "bad stream frame".to_string(),
+            status: Some(200),
+        };
+        assert!(!error.is_retryable());
+        assert!(error.is_terminal());
+        assert!(error.retry_delay(1).is_none());
+        let payload = provider_session_error(&error);
+        assert_eq!(payload["type"], "provider.invalid-output");
+        assert_eq!(payload["status"], 200);
+        assert_eq!(payload["message"], "bad stream frame");
+        let idle = idle_error_for(&RunError::Provider(ProviderError::InvalidOutput {
+            message: "bad stream frame".to_string(),
+            status: Some(200),
+        }));
+        assert_eq!(idle.ty, "provider.invalid-output");
+        assert_eq!(idle.status, Some(200));
+        assert_eq!(idle.message, "bad stream frame");
     }
 
     /// Agent config for tests that exercise the execute-only catalog.
@@ -12969,6 +13159,240 @@ return await tools.read({ file_path: "a.txt" })"#;
                 .as_str()
                 .unwrap()
                 .contains("Available subagents")
+        );
+    }
+
+    async fn mock_anthropic_hosted_tools_provider(
+        axum::extract::State(state): axum::extract::State<ReplayCaptureState>,
+        Json(body): Json<Value>,
+    ) -> Response {
+        state.requests.lock().unwrap().push(body);
+        let turn = state.counter.fetch_add(1, Ordering::SeqCst);
+        let body = if turn == 0 {
+            concat!(
+                "event: message_start\n",
+                "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_h1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"mock\",\"stop_reason\":null,\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n",
+                "event: content_block_start\n",
+                "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"server_tool_use\",\"id\":\"srvtoolu_1\",\"name\":\"web_search\"}}\n\n",
+                "event: content_block_delta\n",
+                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"query\\\":\\\"effect 4\\\"}\"}}\n\n",
+                "event: content_block_stop\n",
+                "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                "event: content_block_start\n",
+                "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"web_search_tool_result\",\"tool_use_id\":\"srvtoolu_1\",\"content\":[{\"type\":\"web_search_result\",\"url\":\"https://example.com\",\"title\":\"Example\"}]}}\n\n",
+                "event: content_block_stop\n",
+                "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+                "event: content_block_start\n",
+                "data: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                "event: content_block_delta\n",
+                "data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"text_delta\",\"text\":\"Found it.\"}}\n\n",
+                "event: content_block_stop\n",
+                "data: {\"type\":\"content_block_stop\",\"index\":2}\n\n",
+                "event: message_delta\n",
+                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":8}}\n\n",
+                "event: message_stop\n",
+                "data: {\"type\":\"message_stop\"}\n\n",
+            )
+        } else {
+            concat!(
+                "event: message_start\n",
+                "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_h2\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"mock\",\"stop_reason\":null,\"usage\":{\"input_tokens\":20,\"output_tokens\":1}}}\n\n",
+                "event: content_block_start\n",
+                "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                "event: content_block_delta\n",
+                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Follow up\"}}\n\n",
+                "event: content_block_stop\n",
+                "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                "event: message_delta\n",
+                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":2}}\n\n",
+                "event: message_stop\n",
+                "data: {\"type\":\"message_stop\"}\n\n",
+            )
+        };
+        Response::builder()
+            .header(header::CONTENT_TYPE, "text/event-stream")
+            .body(Body::from(body))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn anthropic_hosted_server_tools_persist_and_replay_without_local_dispatch() {
+        use stark_providers::ProviderProtocol;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let state = ReplayCaptureState {
+            counter: Arc::new(AtomicUsize::new(0)),
+            requests: Arc::new(Mutex::new(Vec::new())),
+        };
+        let app = Router::new()
+            .route("/messages", post(mock_anthropic_hosted_tools_provider))
+            .with_state(state.clone());
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChatStore::open(dir.path()).await.unwrap();
+        let provider = Provider::new(ProviderConfig {
+            mode: "claude".to_string(),
+            base_url: format!("http://{address}"),
+            api_key: "test".to_string(),
+            model: "claude-opus-5".to_string(),
+        })
+        .unwrap()
+        .with_protocol(ProviderProtocol::AnthropicCompatible);
+        let (tx, _) = broadcast::channel(512);
+        let mut events = tx.subscribe();
+        let ctx = RunContext {
+            group: None,
+            chat_id: "hosted-tools-chat".to_string(),
+            workspace_id: "ws-harness".to_string(),
+            workspace: dir.path().to_path_buf(),
+            role: Some("General".to_string()),
+            scope: "general".to_string(),
+            depth: 0,
+            file_access: crate::FileAccess::Read,
+            model: "claude-opus-5".to_string(),
+            temperature: 0.0,
+            images: Vec::new(),
+            provider: provider.clone(),
+            store: store.clone(),
+            questions: Arc::new(QuestionBroker::new()),
+            tx: tx.clone(),
+            latest: Arc::new(Mutex::new(None)),
+            steering: Arc::new(Mutex::new(VecDeque::new())),
+            follow_up: Arc::new(Mutex::new(VecDeque::new())),
+            checkpoint: None,
+            cancel: CancellationToken::new(),
+            config: None,
+            on_job_done: None,
+            permission_asker: None,
+            message_id: None,
+            tool_call_id: None,
+        };
+        run_agent(ctx, "Search first".to_string()).await.unwrap();
+
+        let mut collected = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            collected.push(event);
+        }
+        let called = collected
+            .iter()
+            .find(|event| event.event == "session.tool.called")
+            .expect("hosted tool called event");
+        assert_eq!(called.data["id"], "srvtoolu_1");
+        assert_eq!(called.data["executed"], true, "{called:?}");
+        assert_eq!(called.data["input"], json!({"query": "effect 4"}));
+        let success = collected
+            .iter()
+            .find(|event| event.event == "session.tool.success")
+            .expect("hosted tool success event");
+        assert_eq!(success.data["executed"], true, "{success:?}");
+        assert!(
+            success.data["content"][0]["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("web_search_result")),
+            "{success:?}"
+        );
+        assert!(
+            collected
+                .iter()
+                .all(|event| event.event != "session.tool.failed"),
+            "{collected:?}"
+        );
+
+        let rollout = stark_store::rollout::find_rollout(store.harness_root(), "hosted-tools-chat")
+            .expect("rollout");
+        let lines = stark_store::rollout::read_rollout(&rollout);
+        let hosted = lines
+            .iter()
+            .find_map(|line| match &line.item {
+                stark_store::rollout::RolloutItem::ResponseItem {
+                    payload:
+                        stark_store::rollout::ResponseItemPayload::FunctionCall {
+                            provider_executed,
+                            hosted_result,
+                            ..
+                        },
+                    ..
+                } if *provider_executed => hosted_result.clone(),
+                _ => None,
+            })
+            .expect("persisted hosted result");
+        assert_eq!(
+            hosted.content,
+            json!([{"type": "web_search_result", "url": "https://example.com", "title": "Example"}])
+        );
+        assert!(!hosted.is_error);
+        assert_eq!(
+            hosted.native,
+            Some(json!({
+                "blockType": "web_search_tool_result",
+                "result": [{"type": "web_search_result", "url": "https://example.com", "title": "Example"}],
+            }))
+        );
+
+        let ctx2 = RunContext {
+            group: None,
+            chat_id: "hosted-tools-chat".to_string(),
+            workspace_id: "ws-harness".to_string(),
+            workspace: dir.path().to_path_buf(),
+            role: Some("General".to_string()),
+            scope: "general".to_string(),
+            depth: 0,
+            file_access: crate::FileAccess::Read,
+            model: "claude-opus-5".to_string(),
+            temperature: 0.0,
+            images: Vec::new(),
+            provider,
+            store,
+            questions: Arc::new(QuestionBroker::new()),
+            tx,
+            latest: Arc::new(Mutex::new(None)),
+            steering: Arc::new(Mutex::new(VecDeque::new())),
+            follow_up: Arc::new(Mutex::new(VecDeque::new())),
+            checkpoint: None,
+            cancel: CancellationToken::new(),
+            config: None,
+            on_job_done: None,
+            permission_asker: None,
+            message_id: None,
+            tool_call_id: None,
+        };
+        run_agent(ctx2, "Follow up".to_string()).await.unwrap();
+
+        let requests = state.requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        let messages = requests[1]["messages"].as_array().expect("messages");
+        let assistant = messages
+            .iter()
+            .find(|message| message["role"] == "assistant")
+            .expect("assistant replay");
+        assert_eq!(
+            assistant["content"],
+            json!([
+                {
+                    "type": "server_tool_use",
+                    "id": "srvtoolu_1",
+                    "name": "web_search",
+                    "input": {"query": "effect 4"},
+                },
+                {
+                    "type": "web_search_tool_result",
+                    "tool_use_id": "srvtoolu_1",
+                    "content": [{"type": "web_search_result", "url": "https://example.com", "title": "Example"}],
+                },
+                {"type": "text", "text": "Found it."},
+            ])
+        );
+        assert!(
+            messages.iter().all(|message| {
+                !message["content"]
+                    .as_array()
+                    .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "tool_result"))
+            }),
+            "hosted results must not replay as local tool_result blocks: {messages:?}"
         );
     }
 }

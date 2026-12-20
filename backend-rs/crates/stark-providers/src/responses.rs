@@ -1003,6 +1003,7 @@ impl ResponsesStreamParser {
                         id: Some(call_id.to_string()),
                         name: Some(name),
                         arguments: None,
+                        provider_executed: false,
                     });
                 }
                 self.tools.insert(resolved, state);
@@ -1140,6 +1141,7 @@ impl ResponsesStreamParser {
                     id: Some(call_id.clone()),
                     name: Some(name.clone()),
                     arguments: None,
+                    provider_executed: false,
                 });
             }
             (index, String::new(), false)
@@ -1183,6 +1185,7 @@ impl ResponsesStreamParser {
                 name: Some(name.clone()),
                 arguments: final_arguments.clone(),
                 header: None,
+                provider_executed: false,
             });
             self.tools.insert(
                 resolved.to_string(),
@@ -1233,6 +1236,7 @@ impl ResponsesStreamParser {
                     id: None,
                     name: None,
                     arguments: Some(suffix),
+                    provider_executed: false,
                 }];
             }
             tool.raw = final_arguments.to_string();
@@ -1251,6 +1255,7 @@ impl ResponsesStreamParser {
             id: None,
             name: None,
             arguments: Some(delta.to_string()),
+            provider_executed: false,
         }]
     }
 
@@ -1354,6 +1359,7 @@ impl ResponsesStreamParser {
                     name: Some(name),
                     arguments: raw,
                     header: None,
+                    provider_executed: false,
                 });
             }
             if let Some(state) = self.tools.get_mut(&id) {
@@ -1987,21 +1993,22 @@ mod tests {
                 id: Some(id),
                 name: Some(name),
                 arguments: None,
+                provider_executed: false,
             } if id == "call_abc" && name == "read"
         ));
         assert!(matches!(
             &events[5],
-            ProviderEvent::ToolCall { index: 0, id: None, name: None, arguments: Some(text) }
+            ProviderEvent::ToolCall { index: 0, id: None, name: None, arguments: Some(text) , provider_executed: false}
                 if text == "{\"file_path\":"
         ));
         assert!(matches!(
             &events[6],
-            ProviderEvent::ToolCall { index: 0, id: None, name: None, arguments: Some(text) }
+            ProviderEvent::ToolCall { index: 0, id: None, name: None, arguments: Some(text) , provider_executed: false}
                 if text == "\"a.txt\"}"
         ));
         assert!(matches!(
             &events[7],
-            ProviderEvent::ToolCallFinal { index: 0, id: Some(id), name: Some(name), arguments, header: None }
+            ProviderEvent::ToolCallFinal { index: 0, id: Some(id), name: Some(name), arguments, header: None , provider_executed: false}
                 if id == "call_abc" && name == "read" && arguments == "{\"file_path\":\"a.txt\"}"
         ));
         assert!(matches!(

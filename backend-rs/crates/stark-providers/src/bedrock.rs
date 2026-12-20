@@ -4,19 +4,23 @@
 //! Ports upstream `vendor/opencode/packages/ai/src/protocols/bedrock-converse.ts`
 //! and `bedrock-event-stream.ts` for Stark's message/tool surface, including
 //! Claude adaptive/budgeted thinking, thinking block binding defaults,
-//! reasoning signature/redacted replay, media lowering and binary
-//! event-stream decoding.
+//! reasoning signature/redacted replay, media lowering, automatic positional
+//! `cachePoint` markers (Claude-id support, TTL, shared four-breakpoint cap)
+//! and binary event-stream decoding.
 //!
 //! DIVERGES FROM vendor/opencode:
 //! - SigV4 signing reads static credentials/region/auth mode from resolved
 //!   model `native` settings and falls back to the environment/shared
 //!   credentials file. Web-identity, container, instance-metadata and SSO
 //!   credential providers are not implemented.
-//! - Stark's `ChatMessage` carries no cache hints or `toolChoice`, so
-//!   `cachePoint` markers and `toolConfig.toolChoice` are omitted. `topP`,
-//!   `topK` and `stopSequences` are not represented by `ProviderSession`.
-//!   `ImagePart` carries no separate MIME/filename pair, so S3 audio/video
-//!   references and per-tool-result error status are not represented.
+//! - Stark's `ChatMessage` carries no explicit cache hints or `toolChoice`, so
+//!   manual `CacheHint`s (including opaque inference-profile ARNs opting in
+//!   through declared targets) and `toolConfig.toolChoice` are omitted; the
+//!   automatic cache policy still emits `cachePoint` markers for matching
+//!   Claude model ids. `topP`, `topK` and `stopSequences` are not represented
+//!   by `ProviderSession`. `ImagePart` carries no separate MIME/filename pair,
+//!   so S3 audio/video references and per-tool-result error status are not
+//!   represented.
 //! - `ProviderEvent` has no `tool-input-error` event; malformed/partial tool
 //!   input still finalizes with its raw JSON text and the core tool parser
 //!   reports the error when the call runs.
@@ -32,6 +36,7 @@ use regex::Regex;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::cache::{Breakpoints, CacheSetting, MessageMark};
 use crate::{
     ChatMessage, ProviderConfig, ProviderError, ProviderEvent, ProviderProtocol, ProviderSession,
     Usage, js_json, wrap_system_update,
@@ -555,6 +560,8 @@ pub(crate) struct RequestBody<'a> {
     pub max_output_tokens: Option<u64>,
     /// Resolved upstream model `native` provider options.
     pub native: Option<&'a Value>,
+    /// Request-level cache policy (upstream `request.cache`).
+    pub cache: CacheSetting,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1187,9 +1194,71 @@ fn user_text_block(text: &str) -> Option<Value> {
     (!text.trim().is_empty()).then(|| json!({"text": text}))
 }
 
+const CLAUDE_5M_CACHE: [&str; 6] = [
+    "anthropic.claude-3-5-sonnet-20241022-v2:0",
+    "anthropic.claude-3-5-haiku-20241022-v1:0",
+    "anthropic.claude-3-7-sonnet-20250219-v1:0",
+    "anthropic.claude-sonnet-4-20250514-v1:0",
+    "anthropic.claude-opus-4-20250514-v1:0",
+    "anthropic.claude-opus-4-1-20250805-v1:0",
+];
+
+const LEGACY_CLAUDE: [&str; 4] = [
+    "anthropic.claude-instant",
+    "anthropic.claude-v1",
+    "anthropic.claude-v2",
+    "anthropic.claude-3-",
+];
+
+/// Positional Bedrock cache markers, mirroring upstream `bedrock-cache.ts`.
+/// A model whose id does not name a cache-capable Claude release (including
+/// opaque application inference profile ARNs without declared capability
+/// targets) gets no markers.
+struct CacheAllocator<'a> {
+    supported: bool,
+    ttl1h: bool,
+    ttl: Option<&'a str>,
+    breakpoints: Breakpoints,
+}
+
+impl<'a> CacheAllocator<'a> {
+    fn new(model_id: &str, ttl: Option<&'a str>) -> Self {
+        let short = CLAUDE_5M_CACHE.iter().any(|id| model_id.contains(id));
+        let supported = model_id.contains("anthropic.claude-")
+            && (short || !LEGACY_CLAUDE.iter().any(|id| model_id.contains(id)));
+        Self {
+            supported,
+            ttl1h: !short,
+            ttl,
+            breakpoints: Breakpoints::new(crate::cache::MAX_BREAKPOINTS),
+        }
+    }
+
+    fn block(&mut self) -> Option<Value> {
+        if !self.supported || !self.breakpoints.take() {
+            return None;
+        }
+        let mut point = Map::new();
+        point.insert("type".to_string(), json!("default"));
+        let ttl = self.ttl.filter(|ttl| *ttl != "1h" || self.ttl1h);
+        if let Some(ttl) = ttl {
+            point.insert("ttl".to_string(), json!(ttl));
+        }
+        Some(json!({"cachePoint": Value::Object(point)}))
+    }
+
+    fn dropped(&self) -> usize {
+        self.breakpoints.dropped()
+    }
+}
+
 pub(crate) fn build_body(input: &RequestBody<'_>) -> Result<Value, ProviderError> {
     let options = parse_native_options(input.native)?;
     let model = input.config.model.as_str();
+    let policy =
+        crate::cache::validate(&input.cache, "Bedrock Converse").map_err(invalid_request)?;
+    let plan = crate::cache::build_plan(&input.cache, input.messages, input.tools.len());
+    let mut cache = CacheAllocator::new(model, policy.ttl.as_deref());
     let metadata_key = crate::metadata_key(ProviderProtocol::BedrockConverse, input.config);
     let session_effort = input
         .effort
@@ -1256,7 +1325,7 @@ pub(crate) fn build_body(input: &RequestBody<'_>) -> Result<Value, ProviderError
     let tool_config = if input.tools.is_empty() {
         None
     } else {
-        let tools: Vec<Value> = input
+        let mut tools: Vec<Value> = input
             .tools
             .iter()
             .filter_map(|tool| {
@@ -1279,6 +1348,12 @@ pub(crate) fn build_body(input: &RequestBody<'_>) -> Result<Value, ProviderError
                 Some(json!({"toolSpec": Value::Object(spec)}))
             })
             .collect();
+        if plan.tools
+            && !tools.is_empty()
+            && let Some(marker) = cache.block()
+        {
+            tools.push(marker);
+        }
         (!tools.is_empty()).then_some(json!({"tools": tools}))
     };
 
@@ -1308,6 +1383,7 @@ pub(crate) fn build_body(input: &RequestBody<'_>) -> Result<Value, ProviderError
         };
 
     for (index, message) in input.messages.iter().enumerate() {
+        let message_mark = plan.message(index);
         if message.role != "tool" {
             flush_media(&mut messages, &mut pending_media, &mut pending_media_kind);
         }
@@ -1316,11 +1392,22 @@ pub(crate) fn build_body(input: &RequestBody<'_>) -> Result<Value, ProviderError
                 let text = message.content.clone().unwrap_or_default();
                 if !text.trim().is_empty() {
                     system.push(json!({"text": text}));
+                    if plan.system.first().copied().unwrap_or(false)
+                        && let Some(marker) = cache.block()
+                    {
+                        system.push(marker);
+                    }
                 }
             }
             "system" => {
                 let text = wrap_system_update(&message.content.clone().unwrap_or_default());
-                push_user_content(&mut messages, vec![json!({"text": text})]);
+                let mut blocks = vec![json!({"text": text})];
+                if message_mark == MessageMark::Text
+                    && let Some(marker) = cache.block()
+                {
+                    blocks.push(marker);
+                }
+                push_user_content(&mut messages, blocks);
             }
             "user" => {
                 let mut content = Vec::new();
@@ -1336,7 +1423,9 @@ pub(crate) fn build_body(input: &RequestBody<'_>) -> Result<Value, ProviderError
                         text.push_str(&image.note);
                     }
                 }
+                let mut text_block_index = None;
                 if let Some(block) = user_text_block(&text) {
+                    text_block_index = Some(content.len());
                     content.push(block);
                 }
                 for image in &message.images {
@@ -1348,6 +1437,23 @@ pub(crate) fn build_body(input: &RequestBody<'_>) -> Result<Value, ProviderError
                     .then_some(image.note.as_str());
                     let (blocks, _) = lower_media(&image.url, filename, &mut document_names)?;
                     content.extend(blocks);
+                }
+                match message_mark {
+                    MessageMark::Text => {
+                        if let Some(text_index) = text_block_index
+                            && let Some(marker) = cache.block()
+                        {
+                            content.insert(text_index + 1, marker);
+                        }
+                    }
+                    MessageMark::Media => {
+                        if !message.images.is_empty()
+                            && let Some(marker) = cache.block()
+                        {
+                            content.push(marker);
+                        }
+                    }
+                    _ => {}
                 }
                 if !content.is_empty() {
                     push_user_content(&mut messages, content);
@@ -1386,11 +1492,14 @@ pub(crate) fn build_body(input: &RequestBody<'_>) -> Result<Value, ProviderError
                         }
                     }));
                 }
+                let mut text_block_index = None;
                 if let Some(text) = message.content.as_deref()
                     && let Some(block) = user_text_block(text)
                 {
+                    text_block_index = Some(content.len());
                     content.push(block);
                 }
+                let mut last_tool_index = None;
                 if let Some(calls) = &message.tool_calls {
                     for call in calls {
                         let arguments = call.function.arguments.trim();
@@ -1401,6 +1510,7 @@ pub(crate) fn build_body(input: &RequestBody<'_>) -> Result<Value, ProviderError
                         };
                         let input_value = remove_empty_tool_input_keys(&input_value);
                         let id = id_normalizer.normalize(&call.id);
+                        last_tool_index = Some(content.len());
                         content.push(json!({
                             "toolUse": {
                                 "toolUseId": id,
@@ -1409,6 +1519,23 @@ pub(crate) fn build_body(input: &RequestBody<'_>) -> Result<Value, ProviderError
                             }
                         }));
                     }
+                }
+                match message_mark {
+                    MessageMark::Text => {
+                        if let Some(text_index) = text_block_index
+                            && let Some(marker) = cache.block()
+                        {
+                            content.insert(text_index + 1, marker);
+                        }
+                    }
+                    MessageMark::Tool => {
+                        if let Some(tool_index) = last_tool_index
+                            && let Some(marker) = cache.block()
+                        {
+                            content.insert(tool_index + 1, marker);
+                        }
+                    }
+                    _ => {}
                 }
                 if !content.is_empty() {
                     messages.push(json!({"role": "assistant", "content": content}));
@@ -1457,21 +1584,25 @@ pub(crate) fn build_body(input: &RequestBody<'_>) -> Result<Value, ProviderError
                     };
                     result_content.push(json!({"text": placeholder}));
                 }
-                push_user_content(
-                    &mut messages,
-                    vec![json!({
-                        "toolResult": {
-                            "toolUseId": id,
-                            "content": result_content,
-                            "status": "success"
-                        }
-                    })],
-                );
+                let mut blocks = vec![json!({
+                    "toolResult": {
+                        "toolUseId": id,
+                        "content": result_content,
+                        "status": "success"
+                    }
+                })];
+                if message_mark == MessageMark::Tool
+                    && let Some(marker) = cache.block()
+                {
+                    blocks.push(marker);
+                }
+                push_user_content(&mut messages, blocks);
             }
             _ => {}
         }
     }
     flush_media(&mut messages, &mut pending_media, &mut pending_media_kind);
+    let _ = cache.dropped();
 
     let mut body = Map::new();
     body.insert("modelId".to_string(), json!(model));
@@ -2382,6 +2513,7 @@ mod tests {
             effort,
             max_output_tokens: max_tokens,
             native,
+            cache: CacheSetting::None,
         })
     }
 
@@ -3797,6 +3929,7 @@ mod tests {
                     max_tokens: None,
                     text_verbosity: None,
                     native: Some(&native),
+                    cache_ttl: None,
                 },
             )
             .await
@@ -4240,6 +4373,7 @@ mod tests {
                     max_tokens: None,
                     text_verbosity: None,
                     native: Some(&native),
+                    cache_ttl: None,
                 },
             )
             .await
@@ -4270,6 +4404,392 @@ mod tests {
         assert!(
             body.get("additionalModelRequestFields").is_none(),
             "auth settings must not leak into model fields: {body}"
+        );
+    }
+
+    fn build_with_cache(
+        config: &ProviderConfig,
+        messages: &[ChatMessage],
+        tools: &[Value],
+        cache: CacheSetting,
+    ) -> Result<Value, ProviderError> {
+        build_body(&RequestBody {
+            config,
+            messages,
+            tools,
+            temperature: 0.0,
+            effort: None,
+            max_output_tokens: None,
+            native: None,
+            cache,
+        })
+    }
+
+    #[test]
+    fn cache_point_omitted_for_unsupported_models() {
+        for id in [
+            "deepseek.r1-v1:0",
+            "meta.llama3-3-70b-instruct-v1:0",
+            "mistral.mistral-large-2402-v1:0",
+            "qwen.qwen3-coder-480b-a35b-v1:0",
+            "openai.gpt-oss-120b-1:0",
+            "cohere.command-r-v1:0",
+            "anthropic.claude-instant-v1",
+            "anthropic.claude-v1",
+            "anthropic.claude-v2",
+            "anthropic.claude-v2:1",
+            "anthropic.claude-3-haiku-20240307-v1:0",
+            "anthropic.claude-3-sonnet-20240229-v1:0",
+            "anthropic.claude-3-opus-20240229-v1:0",
+            "anthropic.claude-3-5-sonnet-20240620-v1:0",
+            "amazon.nova-lite-v1:0",
+            "global.amazon.nova-2-lite-v1:0",
+            "custom-model",
+            "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123",
+        ] {
+            for cache in [
+                CacheSetting::Auto,
+                CacheSetting::None,
+                CacheSetting::Object {
+                    tools: Some(true),
+                    system: Some(true),
+                    messages: Some(crate::cache::MessagesCacheSetting::Tail(3)),
+                    ttl: None,
+                },
+            ] {
+                let config = test_config(id);
+                let messages = vec![
+                    ChatMessage::system("System prefix"),
+                    ChatMessage::user("Question"),
+                    ChatMessage::system("Update"),
+                    ChatMessage::assistant_tool_calls(
+                        Some("Answer".to_string()),
+                        vec![ToolCall::function("call_1", "lookup", "{}")],
+                    ),
+                    ChatMessage::tool("call_1", "Result"),
+                ];
+                let body = build_with_cache(&config, &messages, &[read_tool()], cache).unwrap();
+                assert!(!body.to_string().contains("cachePoint"), "{id}: {body}");
+                assert_eq!(body["modelId"], json!(id));
+                assert_eq!(body["system"], json!([{"text": "System prefix"}]));
+                assert_eq!(
+                    body["toolConfig"]["tools"][0]["toolSpec"]["name"],
+                    json!("read")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn claude_cache_point_support_ttl_and_placement() {
+        for (id, supports_1h) in [
+            ("anthropic.claude-3-5-sonnet-20241022-v2:0", false),
+            ("us.anthropic.claude-3-5-haiku-20241022-v1:0", false),
+            ("eu.anthropic.claude-3-7-sonnet-20250219-v1:0", false),
+            ("apac.anthropic.claude-sonnet-4-20250514-v1:0", false),
+            ("anthropic.claude-opus-4-20250514-v1:0", false),
+            ("anthropic.claude-opus-4-1-20250805-v1:0", false),
+            ("anthropic.claude-sonnet-4-5-20250929-v1:0", true),
+            ("global.anthropic.claude-sonnet-99", true),
+            (
+                "arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-sonnet-4-6",
+                true,
+            ),
+            (
+                "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-sonnet-4-6",
+                true,
+            ),
+        ] {
+            for ttl_request in [None, Some("1h")] {
+                let config = test_config(id);
+                let cache = match ttl_request {
+                    Some(ttl) => CacheSetting::from_ttl(Some(ttl)),
+                    None => CacheSetting::Auto,
+                };
+                let body = build_with_cache(
+                    &config,
+                    &[ChatMessage::system("Agent"), ChatMessage::user("Question")],
+                    &[read_tool()],
+                    cache,
+                )
+                .unwrap();
+                let marker = if ttl_request.is_some() && supports_1h {
+                    json!({"cachePoint": {"type": "default", "ttl": "1h"}})
+                } else {
+                    json!({"cachePoint": {"type": "default"}})
+                };
+                let tools = body["toolConfig"]["tools"].as_array().unwrap();
+                assert_eq!(tools.len(), 2, "{id}: {body}");
+                assert_eq!(tools[0]["toolSpec"]["name"], json!("read"));
+                assert_eq!(tools[1], marker, "{id}: {body}");
+                assert_eq!(
+                    body["system"],
+                    json!([{"text": "Agent"}, marker]),
+                    "{id}: {body}"
+                );
+                assert_eq!(
+                    body["messages"],
+                    json!([{
+                        "role": "user",
+                        "content": [{"text": "Question"}, marker],
+                    }]),
+                    "{id}: {body}"
+                );
+                if ttl_request.is_none() || !supports_1h {
+                    assert!(!body.to_string().contains("\"ttl\""), "{id}: {body}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cache_policy_object_targets_and_tail() {
+        let config = test_config("anthropic.claude-3-5-sonnet-20241022-v2:0");
+        let messages = vec![
+            ChatMessage::system("Base agent"),
+            ChatMessage::user("first user"),
+            ChatMessage::assistant("reply"),
+            ChatMessage::user("latest user"),
+        ];
+        let tools = vec![read_tool()];
+        let auto = build_with_cache(&config, &messages, &tools, CacheSetting::Auto).unwrap();
+        assert_eq!(
+            auto["toolConfig"]["tools"][1],
+            json!({"cachePoint": {"type": "default"}})
+        );
+        assert_eq!(
+            auto["system"],
+            json!([
+                {"text": "Base agent"},
+                {"cachePoint": {"type": "default"}},
+            ])
+        );
+        assert_eq!(
+            auto["messages"],
+            json!([
+                {"role": "user", "content": [{"text": "first user"}]},
+                {"role": "assistant", "content": [{"text": "reply"}]},
+                {
+                    "role": "user",
+                    "content": [
+                        {"text": "latest user"},
+                        {"cachePoint": {"type": "default"}},
+                    ],
+                },
+            ])
+        );
+
+        let none = build_with_cache(&config, &messages, &tools, CacheSetting::None).unwrap();
+        assert!(!none.to_string().contains("cachePoint"), "{none}");
+
+        let no_tools = build_with_cache(
+            &config,
+            &messages,
+            &tools,
+            CacheSetting::Object {
+                tools: Some(false),
+                system: None,
+                messages: None,
+                ttl: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(no_tools["toolConfig"]["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            no_tools["system"][1],
+            json!({"cachePoint": {"type": "default"}})
+        );
+        assert_eq!(
+            no_tools["messages"][2]["content"][1],
+            json!({"cachePoint": {"type": "default"}})
+        );
+
+        let no_system = build_with_cache(
+            &config,
+            &messages,
+            &tools,
+            CacheSetting::Object {
+                tools: None,
+                system: Some(false),
+                messages: None,
+                ttl: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(no_system["system"], json!([{"text": "Base agent"}]));
+        assert_eq!(
+            no_system["toolConfig"]["tools"][1],
+            json!({"cachePoint": {"type": "default"}})
+        );
+
+        let no_messages = build_with_cache(
+            &config,
+            &messages,
+            &tools,
+            CacheSetting::Object {
+                tools: None,
+                system: None,
+                messages: Some(crate::cache::MessagesCacheSetting::Disabled),
+                ttl: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            no_messages["messages"],
+            json!([
+                {"role": "user", "content": [{"text": "first user"}]},
+                {"role": "assistant", "content": [{"text": "reply"}]},
+                {"role": "user", "content": [{"text": "latest user"}]},
+            ])
+        );
+
+        let latest_assistant = build_with_cache(
+            &config,
+            &messages,
+            &tools,
+            CacheSetting::Object {
+                tools: Some(false),
+                system: Some(false),
+                messages: Some(crate::cache::MessagesCacheSetting::LatestAssistant),
+                ttl: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            latest_assistant["messages"][1],
+            json!({
+                "role": "assistant",
+                "content": [
+                    {"text": "reply"},
+                    {"cachePoint": {"type": "default"}},
+                ],
+            })
+        );
+
+        let tail_two = build_with_cache(
+            &config,
+            &messages,
+            &tools,
+            CacheSetting::Object {
+                tools: Some(false),
+                system: Some(false),
+                messages: Some(crate::cache::MessagesCacheSetting::Tail(2)),
+                ttl: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            tail_two["messages"][1]["content"].as_array().unwrap().len(),
+            2
+        );
+        assert_eq!(
+            tail_two["messages"][2]["content"].as_array().unwrap().len(),
+            2
+        );
+    }
+
+    #[test]
+    fn cache_point_after_media_and_tool_call() {
+        let config = test_config("anthropic.claude-3-5-sonnet-20241022-v2:0");
+        let media_only = build_with_cache(
+            &config,
+            &[ChatMessage::user_with_images(
+                "",
+                vec![ImagePart {
+                    url: b64_url("image/png", "AAECAw=="),
+                    note: String::new(),
+                }],
+            )],
+            &[],
+            CacheSetting::Auto,
+        )
+        .unwrap();
+        assert_eq!(
+            media_only["messages"][0]["content"],
+            json!([
+                {"image": {"format": "png", "source": {"bytes": "AAECAw=="}}},
+                {"cachePoint": {"type": "default"}},
+            ])
+        );
+
+        let tool_turn = vec![
+            ChatMessage::user("Question"),
+            ChatMessage::assistant_tool_calls(
+                None,
+                vec![ToolCall::function("call_1", "lookup", "{}")],
+            ),
+            ChatMessage::tool("call_1", "Result"),
+        ];
+        let assistant_mark = build_with_cache(
+            &config,
+            &tool_turn,
+            &[read_tool()],
+            CacheSetting::Object {
+                tools: Some(false),
+                system: Some(false),
+                messages: Some(crate::cache::MessagesCacheSetting::LatestAssistant),
+                ttl: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            assistant_mark["messages"][1],
+            json!({
+                "role": "assistant",
+                "content": [
+                    {"toolUse": {"toolUseId": "call_1", "name": "lookup", "input": {}}},
+                    {"cachePoint": {"type": "default"}},
+                ],
+            })
+        );
+        assert!(
+            !assistant_mark["messages"][2]
+                .to_string()
+                .contains("cachePoint"),
+            "{}",
+            assistant_mark["messages"][2]
+        );
+    }
+
+    #[test]
+    fn cache_point_on_tool_result_and_system_update_tail() {
+        let config = test_config("anthropic.claude-3-5-sonnet-20241022-v2:0");
+        let tool_turn = vec![
+            ChatMessage::user("Question"),
+            ChatMessage::assistant_tool_calls(
+                None,
+                vec![ToolCall::function("call_1", "lookup", "{}")],
+            ),
+            ChatMessage::tool("call_1", "Result"),
+        ];
+        let body = build_with_cache(&config, &tool_turn, &[], CacheSetting::Auto).unwrap();
+        assert_eq!(
+            body["messages"][2]["content"][1],
+            json!({"cachePoint": {"type": "default"}})
+        );
+        assert!(
+            !body["messages"][1].to_string().contains("cachePoint"),
+            "{}",
+            body["messages"][1]
+        );
+
+        let update = build_with_cache(
+            &config,
+            &[ChatMessage::user("Before."), ChatMessage::system("Update.")],
+            &[],
+            CacheSetting::Auto,
+        )
+        .unwrap();
+        assert_eq!(
+            update["messages"],
+            json!([{
+                "role": "user",
+                "content": [
+                    {"text": "Before."},
+                    {"text": "<system-update>\nUpdate.\n</system-update>"},
+                    {"cachePoint": {"type": "default"}},
+                ],
+            }])
         );
     }
 }

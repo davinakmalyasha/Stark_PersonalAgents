@@ -963,6 +963,7 @@ async fn stream_summary(
     affinity: &str,
     text_verbosity: Option<&str>,
     native_options: Option<&Value>,
+    cache_ttl: Option<&str>,
     spend: &mut Tokens,
     sink: &Option<Arc<Mutex<Vec<Tokens>>>>,
 ) -> Result<String, SendError> {
@@ -978,6 +979,7 @@ async fn stream_summary(
         max_tokens,
         text_verbosity,
         native: native_options,
+        cache_ttl,
     };
     let mut stream = match effective
         .stream_chat_for_session(messages, tools, 0.0, session)
@@ -1354,6 +1356,7 @@ async fn send_prompted(
         affinity,
         loaded.text_verbosity.as_deref(),
         loaded.model.native_options.as_ref(),
+        loaded.model.cache_ttl.as_deref(),
         spend,
         sink,
     )
@@ -1384,6 +1387,7 @@ async fn send_prompted(
         affinity,
         loaded.text_verbosity.as_deref(),
         loaded.model.native_options.as_ref(),
+        loaded.model.cache_ttl.as_deref(),
         spend,
         sink,
     )
@@ -2993,7 +2997,7 @@ mod tests {
                     input: 0,
                     output: 0,
                 },
-                cache_ttl: None,
+                cache_ttl: Some("1h".to_string()),
                 native: false,
                 native_options: Some(json!({
                     "thinking": {"type": "enabled", "budget_tokens": 2048}
@@ -3040,6 +3044,23 @@ mod tests {
         assert_eq!(
             requests[0]["thinking"],
             json!({"type": "enabled", "budget_tokens": 2048})
+        );
+        assert_eq!(
+            requests[0]["system"][0]["cache_control"],
+            json!({"type": "ephemeral", "ttl": "1h"})
+        );
+        assert!(
+            requests[0]["messages"]
+                .as_array()
+                .is_some_and(|messages| messages.iter().any(|message| {
+                    message["content"].as_array().is_some_and(|blocks| {
+                        blocks.iter().any(|block| {
+                            block["cache_control"] == json!({"type": "ephemeral", "ttl": "1h"})
+                        })
+                    })
+                })),
+            "{}",
+            requests[0]
         );
     }
 

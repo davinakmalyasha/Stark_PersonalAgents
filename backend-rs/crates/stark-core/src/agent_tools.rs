@@ -1699,7 +1699,7 @@ async fn llm_call(ctx: &RunContext, input: &Value) -> Result<Value, String> {
         });
     let user = format!("{}{}", prompt, schema_suffix(input.get("schema")));
     let affinity = ctx.affinity().await;
-    let native_options = crate::plugins::resolve_native_options(
+    let model_info = crate::plugins::resolve_model_info_for(
         ctx.store.harness_root(),
         &ctx.model,
         &ctx.provider.config().mode,
@@ -1710,7 +1710,8 @@ async fn llm_call(ctx: &RunContext, input: &Value) -> Result<Value, String> {
         reasoning_effort: None,
         max_tokens: None,
         text_verbosity: None,
-        native: native_options.as_ref(),
+        native: model_info.native_options.as_ref(),
+        cache_ttl: model_info.cache_ttl.as_deref(),
     };
     let messages = vec![
         stark_providers::ChatMessage::system(system),

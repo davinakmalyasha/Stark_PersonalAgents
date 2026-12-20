@@ -10,6 +10,7 @@ use thiserror::Error;
 
 mod anthropic;
 mod bedrock;
+mod cache;
 mod gemini;
 mod responses;
 
@@ -1361,6 +1362,11 @@ pub struct ProviderSession<'a> {
     /// settings). Protocols consume the keys they type and pass the rest
     /// through the same way upstream `Protocol.withNative` does.
     pub native: Option<&'a Value>,
+    /// Upstream `model.cache.ttl`, carried on provider requests as the
+    /// request-level cache lifetime (`cache: { ttl }`). Protocol lowering
+    /// attaches it to explicit cache markers (Anthropic `cache_control`,
+    /// Bedrock `cachePoint`).
+    pub cache_ttl: Option<&'a str>,
 }
 
 fn mime_extension(mime: &str) -> &'static str {
@@ -2780,6 +2786,9 @@ impl Provider {
                     effort: session.and_then(|session| session.reasoning_effort),
                     max_tokens: max_output.unwrap_or(anthropic::DEFAULT_MAX_TOKENS),
                     native: session.and_then(|session| session.native),
+                    cache: cache::CacheSetting::from_ttl(
+                        session.and_then(|session| session.cache_ttl),
+                    ),
                 };
                 let body = anthropic::build_body(&input)?;
                 if input.max_tokens > max_output.unwrap_or(0) {
@@ -2820,6 +2829,7 @@ impl Provider {
                 effort: session.and_then(|session| session.reasoning_effort),
                 max_output_tokens: max_output,
                 native: session.and_then(|session| session.native),
+                cache: cache::CacheSetting::from_ttl(session.and_then(|session| session.cache_ttl)),
             })?,
             ProviderProtocol::OpenAiChat => {
                 let (outgoing_tools, converted_customs) = freeform_tools(&projected, formats);
@@ -3818,6 +3828,7 @@ mod tests {
                 max_tokens: None,
                 text_verbosity: None,
                 native: None,
+                cache_ttl: None,
             }),
         );
         assert!(headers.contains(&("x-opencode-session", "chat-parent".to_string())));
@@ -3839,6 +3850,7 @@ mod tests {
                     max_tokens: None,
                     text_verbosity: None,
                     native: None,
+                    cache_ttl: None,
                 })
             )
             .is_empty()

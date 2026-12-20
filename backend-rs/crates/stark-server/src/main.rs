@@ -10579,6 +10579,12 @@ async fn session_generate_handler(
         &model_id,
         variant.as_deref(),
     );
+    let cache_ttl = stark_core::plugins::resolve_cache_ttl(
+        &state.harness_root,
+        &provider_id,
+        &model_id,
+        variant.as_deref(),
+    );
 
     // Settled history (upstream `SessionHistory.preview` with the
     // model boundary): Stark entries carry no completion marker,
@@ -10681,6 +10687,7 @@ async fn session_generate_handler(
         max_tokens: None,
         text_verbosity: None,
         native: native_options.as_ref(),
+        cache_ttl: cache_ttl.as_deref(),
     };
     let completion = match provider
         .complete_text_for_session(&messages, 0.0, session)

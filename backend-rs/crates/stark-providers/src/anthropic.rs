@@ -3,9 +3,12 @@
 //! Ports upstream `vendor/opencode/packages/ai/src/protocols/anthropic-messages.ts`
 //! for the Stark message/tool surface, including adaptive and explicit budgeted
 //! thinking, native provider-option decoding/passthrough, thinking block
-//! binding defaults and signed / redacted reasoning replay. Cache-breakpoint
-//! allocation, hosted server tools, compaction blocks and mid-conversation
-//! tool updates are not yet represented by Stark's `ChatMessage` contract.
+//! binding defaults, signed / redacted reasoning replay, and automatic
+//! prompt-cache breakpoints (`cache_control` on the last tool, system
+//! boundaries and conversation tail, with request TTL and the four-breakpoint
+//! cap). Explicit per-part `CacheHint`s, hosted server tools, compaction
+//! blocks and mid-conversation tool updates are not yet represented by
+//! Stark's `ChatMessage` contract.
 
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
@@ -14,6 +17,7 @@ use base64::Engine as _;
 use regex::Regex;
 use serde_json::{Map, Value, json};
 
+use crate::cache::{Breakpoints, CacheSetting, MessageMark, valid_ttl as valid_cache_ttl};
 use crate::{
     ChatMessage, ImagePart, ProviderConfig, ProviderError, ProviderEvent, ProviderProtocol,
     ProviderSession, Usage, js_json, usage_cache_ttl, wrap_system_update,
@@ -69,6 +73,8 @@ pub(crate) struct RequestBody<'a> {
     pub max_tokens: u64,
     /// Resolved upstream model `native` provider options.
     pub native: Option<&'a Value>,
+    /// Request-level cache policy (upstream `request.cache`).
+    pub cache: CacheSetting,
 }
 
 pub(crate) fn endpoint(config: &ProviderConfig, native: bool) -> String {
@@ -522,11 +528,6 @@ fn parse_output_config(value: &Value) -> Result<(Option<String>, Option<Value>),
     Ok((effort, format))
 }
 
-fn valid_cache_ttl(value: &str) -> bool {
-    let digits = value.chars().take_while(char::is_ascii_digit).count();
-    digits > 0 && digits < value.len() && matches!(&value[digits..], "ms" | "s" | "m" | "h" | "d")
-}
-
 fn parse_cache_control(value: &Value) -> Result<Value, ProviderError> {
     let object = value
         .as_object()
@@ -772,20 +773,79 @@ fn scrub_tool_call_id(id: &str) -> String {
         .collect()
 }
 
+fn cache_control_value(ttl: Option<&str>) -> Value {
+    match ttl {
+        Some(ttl) => json!({"type": "ephemeral", "ttl": ttl}),
+        None => json!({"type": "ephemeral"}),
+    }
+}
+
+fn mark_cache_control(block: &mut Value, breakpoints: &mut Breakpoints, ttl: Option<&str>) {
+    if breakpoints.take()
+        && let Some(object) = block.as_object_mut()
+    {
+        object.insert("cache_control".to_string(), cache_control_value(ttl));
+    }
+}
+
+struct HeldUpdate {
+    text: String,
+    cache: bool,
+}
+
 pub(crate) fn build_body(input: &RequestBody<'_>) -> Result<Value, ProviderError> {
     let model = input.config.model.as_str();
+    let policy =
+        crate::cache::validate(&input.cache, "Anthropic Messages").map_err(invalid_request)?;
+    let ttl = policy.ttl.as_deref();
+    let plan = crate::cache::build_plan(&input.cache, input.messages, input.tools.len());
+    let mut breakpoints = Breakpoints::new(crate::cache::MAX_BREAKPOINTS);
+
+    // Cache hints are allocated in invalidation order: tools -> system -> messages.
+    let mut tools: Vec<Value> = input
+        .tools
+        .iter()
+        .filter_map(|tool| {
+            let function = tool.get("function")?;
+            let name = function.get("name").and_then(Value::as_str)?;
+            let description = function
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let input_schema = function
+                .get("parameters")
+                .cloned()
+                .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
+            Some(json!({
+                "name": name,
+                "description": description,
+                "input_schema": input_schema,
+            }))
+        })
+        .collect();
+    if plan.tools
+        && let Some(last) = tools.last_mut()
+    {
+        mark_cache_control(last, &mut breakpoints, ttl);
+    }
+
     let mut system = Vec::new();
     let mut messages: Vec<Value> = Vec::new();
-    let mut held: Vec<String> = Vec::new();
+    let mut held: Vec<HeldUpdate> = Vec::new();
     let hold_updates = supports_native_system_updates(model);
 
     for (index, message) in input.messages.iter().enumerate() {
+        let message_mark = plan.message(index);
         match message.role.as_str() {
             "system" => {
                 let text = message.content.clone().unwrap_or_default();
                 if index == 0 {
                     if !text.is_empty() {
-                        system.push(json!({"type": "text", "text": text}));
+                        let mut block = json!({"type": "text", "text": text});
+                        if plan.system.first().copied().unwrap_or(false) {
+                            mark_cache_control(&mut block, &mut breakpoints, ttl);
+                        }
+                        system.push(block);
                     }
                     continue;
                 }
@@ -794,13 +854,15 @@ pub(crate) fn build_body(input: &RequestBody<'_>) -> Result<Value, ProviderError
                         "Anthropic Messages system updates cannot split a local tool call from its tool result",
                     ));
                 }
+                let cache = message_mark == MessageMark::Text;
                 if hold_updates {
-                    held.push(text);
+                    held.push(HeldUpdate { text, cache });
                 } else {
-                    append_to_user_turn(
-                        &mut messages,
-                        json!({"type": "text", "text": wrap_system_update(&text)}),
-                    );
+                    let mut block = json!({"type": "text", "text": wrap_system_update(&text)});
+                    if cache {
+                        mark_cache_control(&mut block, &mut breakpoints, ttl);
+                    }
+                    append_to_user_turn(&mut messages, block);
                 }
             }
             "user" => {
@@ -816,10 +878,20 @@ pub(crate) fn build_body(input: &RequestBody<'_>) -> Result<Value, ProviderError
                     }
                 }
                 if !text.trim().is_empty() {
-                    blocks.push(json!({"type": "text", "text": text}));
+                    let mut block = json!({"type": "text", "text": text});
+                    if message_mark == MessageMark::Text {
+                        mark_cache_control(&mut block, &mut breakpoints, ttl);
+                    }
+                    blocks.push(block);
                 }
                 for image in &message.images {
                     blocks.push(lower_image_part(image)?);
+                }
+                if message_mark == MessageMark::Media
+                    && !message.images.is_empty()
+                    && let Some(last) = blocks.last_mut()
+                {
+                    mark_cache_control(last, &mut breakpoints, ttl);
                 }
                 if !blocks.is_empty() {
                     messages.push(json!({"role": "user", "content": blocks}));
@@ -835,8 +907,13 @@ pub(crate) fn build_body(input: &RequestBody<'_>) -> Result<Value, ProviderError
                 if let Some(text) = message.content.as_deref()
                     && !text.trim().is_empty()
                 {
-                    blocks.push(json!({"type": "text", "text": text}));
+                    let mut block = json!({"type": "text", "text": text});
+                    if message_mark == MessageMark::Text {
+                        mark_cache_control(&mut block, &mut breakpoints, ttl);
+                    }
+                    blocks.push(block);
                 }
+                let mut last_tool_index = None;
                 if let Some(calls) = &message.tool_calls {
                     for call in calls {
                         let arguments = call.function.arguments.trim();
@@ -845,6 +922,7 @@ pub(crate) fn build_body(input: &RequestBody<'_>) -> Result<Value, ProviderError
                         } else {
                             serde_json::from_str::<Value>(arguments).unwrap_or_else(|_| json!({}))
                         };
+                        last_tool_index = Some(blocks.len());
                         blocks.push(json!({
                             "type": "tool_use",
                             "id": scrub_tool_call_id(&call.id),
@@ -853,19 +931,27 @@ pub(crate) fn build_body(input: &RequestBody<'_>) -> Result<Value, ProviderError
                         }));
                     }
                 }
+                if message_mark == MessageMark::Tool
+                    && let Some(tool_index) = last_tool_index
+                {
+                    mark_cache_control(&mut blocks[tool_index], &mut breakpoints, ttl);
+                }
                 if !blocks.is_empty() {
-                    release_held(&mut messages, &mut held);
+                    release_held(&mut messages, &mut held, &mut breakpoints, ttl);
                     messages.push(json!({"role": "assistant", "content": blocks}));
                 }
             }
             "tool" => {
                 let id = scrub_tool_call_id(message.tool_call_id.as_deref().unwrap_or_default());
                 let content = message.content.clone().unwrap_or_default();
-                let block = json!({
+                let mut block = json!({
                     "type": "tool_result",
                     "tool_use_id": id,
                     "content": content,
                 });
+                if message_mark == MessageMark::Tool {
+                    mark_cache_control(&mut block, &mut breakpoints, ttl);
+                }
                 let merge = messages.last().is_some_and(|previous| {
                     previous.get("role").and_then(Value::as_str) == Some("user")
                         && previous
@@ -891,29 +977,8 @@ pub(crate) fn build_body(input: &RequestBody<'_>) -> Result<Value, ProviderError
             _ => {}
         }
     }
-    release_held(&mut messages, &mut held);
-
-    let tools: Vec<Value> = input
-        .tools
-        .iter()
-        .filter_map(|tool| {
-            let function = tool.get("function")?;
-            let name = function.get("name").and_then(Value::as_str)?;
-            let description = function
-                .get("description")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            let input_schema = function
-                .get("parameters")
-                .cloned()
-                .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
-            Some(json!({
-                "name": name,
-                "description": description,
-                "input_schema": input_schema,
-            }))
-        })
-        .collect();
+    release_held(&mut messages, &mut held, &mut breakpoints, ttl);
+    let _ = breakpoints.dropped();
 
     let options = parse_native_options(input.native)?;
     let session_effort = input
@@ -1103,19 +1168,29 @@ fn append_to_user_turn(messages: &mut Vec<Value>, block: Value) {
     messages.push(json!({"role": "user", "content": [block]}));
 }
 
-fn release_held(messages: &mut Vec<Value>, held: &mut Vec<String>) {
+fn release_held(
+    messages: &mut Vec<Value>,
+    held: &mut Vec<HeldUpdate>,
+    breakpoints: &mut Breakpoints,
+    ttl: Option<&str>,
+) {
     let native = accepts_native_system_after(messages);
     for update in held.drain(..) {
         if native {
+            let mut block = json!({"type": "text", "text": update.text});
+            if update.cache {
+                mark_cache_control(&mut block, breakpoints, ttl);
+            }
             messages.push(json!({
                 "role": "system",
-                "content": [{"type": "text", "text": update}],
+                "content": [block],
             }));
         } else {
-            append_to_user_turn(
-                messages,
-                json!({"type": "text", "text": wrap_system_update(&update)}),
-            );
+            let mut block = json!({"type": "text", "text": wrap_system_update(&update.text)});
+            if update.cache {
+                mark_cache_control(&mut block, breakpoints, ttl);
+            }
+            append_to_user_turn(messages, block);
         }
     }
 }
@@ -1984,6 +2059,7 @@ mod tests {
             effort: None,
             max_tokens: DEFAULT_MAX_TOKENS,
             native: None,
+            cache: CacheSetting::None,
         })
         .unwrap();
         assert_eq!(
@@ -2043,6 +2119,7 @@ mod tests {
             effort: None,
             max_tokens: DEFAULT_MAX_TOKENS,
             native: None,
+            cache: CacheSetting::None,
         })
         .unwrap();
         assert_eq!(
@@ -2072,6 +2149,7 @@ mod tests {
             effort: Some("high"),
             max_tokens: DEFAULT_MAX_TOKENS,
             native: None,
+            cache: CacheSetting::None,
         })
         .unwrap();
         assert_eq!(
@@ -2130,6 +2208,7 @@ mod tests {
             effort: None,
             max_tokens: DEFAULT_MAX_TOKENS,
             native: None,
+            cache: CacheSetting::None,
         })
         .unwrap();
         assert_eq!(
@@ -2296,6 +2375,7 @@ mod tests {
             max_tokens: None,
             text_verbosity: None,
             native: None,
+            cache_ttl: None,
         };
         let mut stream = provider
             .stream_chat_for_session(
@@ -2414,6 +2494,7 @@ mod tests {
             effort: None,
             max_tokens: DEFAULT_MAX_TOKENS,
             native: None,
+            cache: CacheSetting::None,
         })
         .unwrap();
         assert_eq!(
@@ -2445,6 +2526,7 @@ mod tests {
             effort: None,
             max_tokens: DEFAULT_MAX_TOKENS,
             native: None,
+            cache: CacheSetting::None,
         })
         .unwrap();
         assert_eq!(
@@ -2468,6 +2550,7 @@ mod tests {
             effort: None,
             max_tokens: DEFAULT_MAX_TOKENS,
             native: None,
+            cache: CacheSetting::None,
         })
         .unwrap();
         assert_eq!(
@@ -2490,6 +2573,7 @@ mod tests {
             effort: None,
             max_tokens: DEFAULT_MAX_TOKENS,
             native: None,
+            cache: CacheSetting::None,
         })
         .unwrap();
         assert_eq!(
@@ -2563,6 +2647,7 @@ mod tests {
                 effort: Some("low"),
                 max_tokens: DEFAULT_MAX_TOKENS,
                 native: None,
+                cache: CacheSetting::None,
             })
             .unwrap();
             assert_eq!(
@@ -2591,6 +2676,7 @@ mod tests {
             effort: None,
             max_tokens,
             native: Some(native),
+            cache: CacheSetting::None,
         })
     }
 
@@ -2849,6 +2935,7 @@ mod tests {
                 effort: Some("high"),
                 max_tokens: DEFAULT_MAX_TOKENS,
                 native: None,
+                cache: CacheSetting::None,
             })
             .unwrap();
             assert_eq!(
@@ -2865,5 +2952,404 @@ mod tests {
                 assert_eq!(body["output_config"], json!({"effort": "high"}));
             }
         }
+    }
+
+    fn build_with_cache(
+        config: &ProviderConfig,
+        messages: &[ChatMessage],
+        tools: &[Value],
+        cache: CacheSetting,
+    ) -> Result<Value, ProviderError> {
+        build_body(&RequestBody {
+            config,
+            messages,
+            tools,
+            temperature: 0.0,
+            effort: None,
+            max_tokens: DEFAULT_MAX_TOKENS,
+            native: None,
+            cache,
+        })
+    }
+
+    #[test]
+    fn auto_cache_policy_marks_last_tool_system_and_conversation_tail() {
+        let config = test_config("anthropic", "claude-sonnet-4-6");
+        let messages = vec![
+            ChatMessage::system("Base agent"),
+            ChatMessage::user("first user"),
+            ChatMessage::assistant("assistant reply"),
+            ChatMessage::user("latest user"),
+        ];
+        let tools = vec![read_tool()];
+        let body = build_with_cache(&config, &messages, &tools, CacheSetting::Auto).unwrap();
+        assert_eq!(
+            body["tools"][0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+        assert_eq!(
+            body["system"],
+            json!([{
+                "type": "text",
+                "text": "Base agent",
+                "cache_control": {"type": "ephemeral"},
+            }])
+        );
+        assert_eq!(
+            body["messages"][0],
+            json!({"role": "user", "content": [{"type": "text", "text": "first user"}]})
+        );
+        assert_eq!(
+            body["messages"][1],
+            json!({"role": "assistant", "content": [{"type": "text", "text": "assistant reply"}]})
+        );
+        assert_eq!(
+            body["messages"][2],
+            json!({
+                "role": "user",
+                "content": [{
+                    "type": "text",
+                    "text": "latest user",
+                    "cache_control": {"type": "ephemeral"},
+                }],
+            })
+        );
+    }
+
+    #[test]
+    fn cache_policy_none_and_granular_object_options() {
+        let config = test_config("anthropic", "claude-sonnet-4-6");
+        let messages = vec![
+            ChatMessage::system("Base agent"),
+            ChatMessage::user("Hello"),
+        ];
+        let tools = vec![read_tool()];
+        let none = build_with_cache(&config, &messages, &tools, CacheSetting::None).unwrap();
+        assert!(!none.to_string().contains("cache_control"), "{none}");
+
+        let tools_only = build_with_cache(
+            &config,
+            &messages,
+            &tools,
+            CacheSetting::Object {
+                tools: Some(true),
+                system: Some(false),
+                messages: Some(crate::cache::MessagesCacheSetting::Disabled),
+                ttl: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            tools_only["tools"][0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+        assert!(tools_only["system"][0].get("cache_control").is_none());
+        assert!(
+            tools_only["messages"][0]["content"][0]
+                .get("cache_control")
+                .is_none()
+        );
+
+        let latest_assistant = build_with_cache(
+            &config,
+            &[
+                ChatMessage::user("u1"),
+                ChatMessage::assistant("a1"),
+                ChatMessage::user("u2"),
+            ],
+            &[],
+            CacheSetting::Object {
+                tools: Some(false),
+                system: Some(false),
+                messages: Some(crate::cache::MessagesCacheSetting::LatestAssistant),
+                ttl: None,
+            },
+        )
+        .unwrap();
+        assert!(
+            latest_assistant["messages"][0]["content"][0]
+                .get("cache_control")
+                .is_none()
+        );
+        assert_eq!(
+            latest_assistant["messages"][1]["content"][0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+        assert!(
+            latest_assistant["messages"][2]["content"][0]
+                .get("cache_control")
+                .is_none()
+        );
+
+        let tail_two = build_with_cache(
+            &config,
+            &[
+                ChatMessage::user("u1"),
+                ChatMessage::assistant("a1"),
+                ChatMessage::user("u2"),
+                ChatMessage::assistant("a2"),
+            ],
+            &[],
+            CacheSetting::Object {
+                tools: Some(false),
+                system: Some(false),
+                messages: Some(crate::cache::MessagesCacheSetting::Tail(2)),
+                ttl: None,
+            },
+        )
+        .unwrap();
+        assert!(
+            tail_two["messages"][0]["content"][0]
+                .get("cache_control")
+                .is_none()
+        );
+        assert!(
+            tail_two["messages"][1]["content"][0]
+                .get("cache_control")
+                .is_none()
+        );
+        assert_eq!(
+            tail_two["messages"][2]["content"][0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+        assert_eq!(
+            tail_two["messages"][3]["content"][0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+    }
+
+    #[test]
+    fn cache_ttl_flows_through_markers_and_invalid_ttl_is_rejected() {
+        let config = test_config("anthropic", "claude-sonnet-4-6");
+        let messages = vec![ChatMessage::system("Sys"), ChatMessage::user("hi")];
+        let tools = vec![read_tool()];
+        let body = build_with_cache(
+            &config,
+            &messages,
+            &tools,
+            CacheSetting::from_ttl(Some("1h")),
+        )
+        .unwrap();
+        assert_eq!(
+            body["tools"][0]["cache_control"],
+            json!({"type": "ephemeral", "ttl": "1h"})
+        );
+        assert_eq!(
+            body["system"][0]["cache_control"],
+            json!({"type": "ephemeral", "ttl": "1h"})
+        );
+        assert_eq!(
+            body["messages"][0]["content"][0]["cache_control"],
+            json!({"type": "ephemeral", "ttl": "1h"})
+        );
+
+        let error = build_with_cache(
+            &config,
+            &messages,
+            &tools,
+            CacheSetting::Object {
+                tools: None,
+                system: None,
+                messages: None,
+                ttl: Some("future-ttl".to_string()),
+            },
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("cache.ttl"), "{error}");
+    }
+
+    #[test]
+    fn cache_message_targets_cover_media_tool_results_and_assistant_tool_calls() {
+        let config = test_config("anthropic", "claude-sonnet-4-6");
+        let image_only = vec![ChatMessage::user_with_images(
+            "",
+            vec![ImagePart {
+                url: "data:image/png;base64,AAECAw==".to_string(),
+                note: String::new(),
+            }],
+        )];
+        let body = build_with_cache(
+            &config,
+            &image_only,
+            &[],
+            CacheSetting::Object {
+                tools: Some(false),
+                system: Some(false),
+                messages: Some(crate::cache::MessagesCacheSetting::Tail(1)),
+                ttl: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            body["messages"][0]["content"][0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+
+        let tool_turn = vec![
+            ChatMessage::user("Question"),
+            ChatMessage::assistant_tool_calls(
+                None,
+                vec![ToolCall::function("call_1", "lookup", "{}")],
+            ),
+            ChatMessage::tool("call_1", "Result"),
+        ];
+        let assistant_mark = build_with_cache(
+            &config,
+            &tool_turn,
+            &[],
+            CacheSetting::Object {
+                tools: Some(false),
+                system: Some(false),
+                messages: Some(crate::cache::MessagesCacheSetting::LatestAssistant),
+                ttl: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            assistant_mark["messages"][1]["content"][0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+        assert!(
+            assistant_mark["messages"][2]["content"][0]
+                .get("cache_control")
+                .is_none()
+        );
+
+        let tool_result_mark =
+            build_with_cache(&config, &tool_turn, &[], CacheSetting::Auto).unwrap();
+        assert_eq!(
+            tool_result_mark["messages"][2]["content"][0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+        assert!(
+            tool_result_mark["messages"][1]["content"][0]
+                .get("cache_control")
+                .is_none()
+        );
+
+        let reasoning_only = vec![
+            ChatMessage::assistant("").with_reasoning(vec![crate::ReasoningPart::new("plan")]),
+        ];
+        let reasoning = build_with_cache(
+            &config,
+            &reasoning_only,
+            &[],
+            CacheSetting::Object {
+                tools: Some(false),
+                system: Some(false),
+                messages: Some(crate::cache::MessagesCacheSetting::LatestAssistant),
+                ttl: None,
+            },
+        )
+        .unwrap();
+        assert!(
+            !reasoning.to_string().contains("cache_control"),
+            "{reasoning}"
+        );
+    }
+
+    #[test]
+    fn cache_policy_budget_caps_auto_placements_on_the_wire() {
+        let config = test_config("anthropic", "claude-sonnet-4-6");
+        let messages = vec![
+            ChatMessage::system("System"),
+            ChatMessage::user("u1"),
+            ChatMessage::assistant("a1"),
+            ChatMessage::user("u2"),
+            ChatMessage::assistant("a2"),
+        ];
+        let tools = vec![read_tool()];
+        let body = build_with_cache(
+            &config,
+            &messages,
+            &tools,
+            CacheSetting::Object {
+                tools: None,
+                system: None,
+                messages: Some(crate::cache::MessagesCacheSetting::Tail(4)),
+                ttl: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            body["tools"][0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+        assert_eq!(
+            body["system"][0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+        // Policy budget is 4: tool + system + the two oldest messages in the
+        // tail window. Later messages receive no hint.
+        assert_eq!(
+            body["messages"][0]["content"][0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+        assert_eq!(
+            body["messages"][1]["content"][0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+        assert!(
+            body["messages"][2]["content"][0]
+                .get("cache_control")
+                .is_none()
+        );
+        assert!(
+            body["messages"][3]["content"][0]
+                .get("cache_control")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn cache_tail_marks_wrapped_and_native_system_updates() {
+        let wrapped_config = test_config("anthropic", "claude-sonnet-4-5");
+        let wrapped = build_with_cache(
+            &wrapped_config,
+            &[
+                ChatMessage::user("Before."),
+                ChatMessage::system("Operator update."),
+            ],
+            &[],
+            CacheSetting::Auto,
+        )
+        .unwrap();
+        assert_eq!(
+            wrapped["messages"][0],
+            json!({
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Before."},
+                    {
+                        "type": "text",
+                        "text": "<system-update>\nOperator update.\n</system-update>",
+                        "cache_control": {"type": "ephemeral"},
+                    },
+                ],
+            })
+        );
+
+        let native_config = test_config("anthropic", "claude-opus-4-8");
+        let native = build_with_cache(
+            &native_config,
+            &[
+                ChatMessage::user("Before."),
+                ChatMessage::system("Operator update."),
+            ],
+            &[],
+            CacheSetting::Auto,
+        )
+        .unwrap();
+        assert_eq!(
+            native["messages"][1],
+            json!({
+                "role": "system",
+                "content": [{
+                    "type": "text",
+                    "text": "Operator update.",
+                    "cache_control": {"type": "ephemeral"},
+                }],
+            })
+        );
     }
 }

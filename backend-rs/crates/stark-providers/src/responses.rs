@@ -1551,6 +1551,7 @@ mod tests {
             max_tokens: None,
             text_verbosity: Some("low"),
             native: None,
+            cache_ttl: None,
         };
         let mut stream = provider
             .stream_chat_for_session(

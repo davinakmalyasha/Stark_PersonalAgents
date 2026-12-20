@@ -824,7 +824,7 @@ async fn title_attempt(
     workspace_id: &str,
     workspace_path: &Path,
 ) -> Option<String> {
-    let native_options = crate::plugins::resolve_native_options(
+    let model_info = crate::plugins::resolve_model_info_for(
         store.harness_root(),
         model,
         &provider.config().mode,
@@ -840,7 +840,8 @@ async fn title_attempt(
                 reasoning_effort: None,
                 max_tokens: None,
                 text_verbosity: None,
-                native: native_options.as_ref(),
+                native: model_info.native_options.as_ref(),
+                cache_ttl: model_info.cache_ttl.as_deref(),
             },
         )
         .await
@@ -2708,6 +2709,7 @@ async fn run_agent_inner(
     };
     let text_verbosity: Option<String> = plugins::verbosity_for(&model_info).map(str::to_string);
     let native_options = model_info.native_options.clone();
+    let cache_ttl = model_info.cache_ttl.clone();
     // Goal plugin startup sweep: pause goals an earlier process left
     // active (idempotent; only writes on boot mismatch).
     plugins::goal_boot_sweep(&ctx.store).await;
@@ -3263,6 +3265,7 @@ async fn run_agent_inner(
                             max_tokens: None,
                             text_verbosity: text_verbosity.as_deref(),
                             native: native_options.as_ref(),
+                            cache_ttl: cache_ttl.as_deref(),
                         },
                     )
                     .await
@@ -8824,10 +8827,16 @@ return await tools.read({ file_path: "a.txt" })"#;
                         "models": {
                             "claude-opus-5": {
                                 "id": "claude-opus-5",
-                                "settings": {"thinking": {"type": "adaptive", "display": "summarized"}},
+                                "settings": {
+                                    "thinking": {"type": "adaptive", "display": "summarized"},
+                                    "cache": {"ttl": "1h"}
+                                },
                                 "variants": [{
                                     "id": "fast",
-                                    "settings": {"thinking": {"type": "disabled"}}
+                                    "settings": {
+                                        "thinking": {"type": "disabled"},
+                                        "cache": {"ttl": "5m"}
+                                    }
                                 }]
                             }
                         }
@@ -8886,6 +8895,20 @@ return await tools.read({ file_path: "a.txt" })"#;
             requests[1]["thinking"],
             json!({"type": "adaptive", "display": "summarized"})
         );
+        // Request-level cache TTL comes from model settings (variants cannot
+        // change prompt caching) and flows onto Anthropic markers.
+        assert_eq!(
+            requests[0]["system"][0]["cache_control"],
+            json!({"type": "ephemeral", "ttl": "1h"})
+        );
+        assert_eq!(
+            requests[0]["messages"][0]["content"][0]["cache_control"],
+            json!({"type": "ephemeral", "ttl": "1h"})
+        );
+        assert_eq!(
+            requests[1]["system"][0]["cache_control"],
+            json!({"type": "ephemeral", "ttl": "1h"})
+        );
     }
 
     #[tokio::test]
@@ -8921,7 +8944,10 @@ return await tools.read({ file_path: "a.txt" })"#;
                     "models": {
                         "claude-opus-5": {
                             "id": "claude-opus-5",
-                            "settings": {"thinking": {"type": "adaptive"}},
+                            "settings": {
+                                "thinking": {"type": "adaptive"},
+                                "cache": {"ttl": "1h"}
+                            },
                             "variants": [{
                                 "id": "fast",
                                 "settings": {"thinking": {"type": "enabled", "budgetTokens": 2048}}
@@ -8982,6 +9008,23 @@ return await tools.read({ file_path: "a.txt" })"#;
             assert_eq!(
                 request["thinking"],
                 json!({"type": "enabled", "budget_tokens": 2048}),
+                "request {index}: {request}"
+            );
+            assert_eq!(
+                request["system"][0]["cache_control"],
+                json!({"type": "ephemeral", "ttl": "1h"}),
+                "request {index}: {request}"
+            );
+            assert!(
+                request["messages"]
+                    .as_array()
+                    .is_some_and(|messages| messages.iter().any(|message| {
+                        message["content"].as_array().is_some_and(|blocks| {
+                            blocks.iter().any(|block| {
+                                block["cache_control"] == json!({"type": "ephemeral", "ttl": "1h"})
+                            })
+                        })
+                    })),
                 "request {index}: {request}"
             );
         }
@@ -12542,6 +12585,7 @@ return await tools.read({ file_path: "a.txt" })"#;
                     max_tokens: None,
                     text_verbosity: None,
                     native: None,
+                    cache_ttl: None,
                 },
             )
             .await
@@ -12588,6 +12632,7 @@ return await tools.read({ file_path: "a.txt" })"#;
                     max_tokens: None,
                     text_verbosity: None,
                     native: None,
+                    cache_ttl: None,
                 },
             )
             .await

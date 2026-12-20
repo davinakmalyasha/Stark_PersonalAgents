@@ -257,6 +257,35 @@ pub fn resolve_native_options_for(
     .native_options
 }
 
+/// Resolved upstream model prompt-cache lifetime (`model.cache.ttl`) for
+/// separate provider/model ids.
+pub fn resolve_cache_ttl(
+    harness_root: &Path,
+    provider_id: &str,
+    model_id: &str,
+    variant: Option<&str>,
+) -> Option<String> {
+    resolve_model_info(
+        harness_root,
+        &ModelRefParts {
+            provider_id: provider_id.to_string(),
+            id: model_id.to_string(),
+            variant: variant.map(str::to_string),
+        },
+    )
+    .cache_ttl
+}
+
+/// Resolved upstream model prompt-cache lifetime for a
+/// `provider/model#variant` or bare model id.
+pub fn resolve_cache_ttl_for(
+    harness_root: &Path,
+    model: &str,
+    fallback_provider: &str,
+) -> Option<String> {
+    resolve_model_info_for(harness_root, model, fallback_provider).cache_ttl
+}
+
 // ---------------------------------------------------------------------------
 // Optimize plugin (opencode.prompt.openai/anthropic/arcee/meta)
 
@@ -1382,15 +1411,15 @@ async fn goal_judge_attempt(
     );
     let mut judge_messages = messages.to_vec();
     judge_messages.push(ChatMessage::user(prompt));
-    let parts = parse_model_ref(&ctx.model);
-    let info = resolve_model_info(ctx.store.harness_root(), &parts);
+    let model_info = resolve_model_info(ctx.store.harness_root(), &parse_model_ref(&ctx.model));
     let session = ProviderSession {
         session_id: &ctx.chat_id,
         affinity,
         reasoning_effort: ctx.thinking(),
         max_tokens: None,
-        text_verbosity: verbosity_for(&info),
-        native: info.native_options.as_ref(),
+        text_verbosity: verbosity_for(&model_info),
+        native: model_info.native_options.as_ref(),
+        cache_ttl: model_info.cache_ttl.as_deref(),
     };
     match ctx
         .provider
@@ -2083,6 +2112,7 @@ pub async fn warming_on_request(ctx: &RunContext, last_user_text: Option<&str>) 
     let thinking = ctx.thinking().map(str::to_string);
     let verbosity = verbosity_for(&info).map(str::to_string);
     let native_options = info.native_options;
+    let cache_ttl = info.cache_ttl;
     let handle = tokio::spawn(async move {
         let start = std::time::Instant::now();
         let expires = start + Duration::from_millis(duration_ms.max(0) as u64);
@@ -2107,6 +2137,7 @@ pub async fn warming_on_request(ctx: &RunContext, last_user_text: Option<&str>) 
                 max_tokens: None,
                 text_verbosity: verbosity.as_deref(),
                 native: native_options.as_ref(),
+                cache_ttl: cache_ttl.as_deref(),
             };
             let messages = vec![ChatMessage::user(prompt.clone())];
             if provider
@@ -2784,6 +2815,7 @@ mod tests {
             variant: None,
         };
         let info = resolve_model_info(dir.path(), &base);
+        assert_eq!(info.cache_ttl.as_deref(), Some("1h"));
         assert_eq!(
             info.native_options,
             Some(json!({
@@ -2797,6 +2829,18 @@ mod tests {
                 variant: Some("fast".to_string()),
                 ..base
             },
+        );
+        // Variants cannot change the prompt cache: upstream omits `cache`
+        // from variant settings before merging.
+        assert_eq!(info.cache_ttl.as_deref(), Some("1h"));
+        assert_eq!(
+            resolve_cache_ttl_for(dir.path(), "claude-sonnet-4-5#fast", "anthropic").as_deref(),
+            Some("1h")
+        );
+        assert_eq!(
+            resolve_cache_ttl(dir.path(), "anthropic", "claude-sonnet-4-5", Some("fast"))
+                .as_deref(),
+            Some("1h")
         );
         assert_eq!(
             info.native_options,

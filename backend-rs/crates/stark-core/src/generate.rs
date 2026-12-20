@@ -166,6 +166,15 @@ fn resolved_native_options(harness_root: &Path, resolved: &ResolvedModel) -> Opt
     )
 }
 
+fn resolved_cache_ttl(harness_root: &Path, resolved: &ResolvedModel) -> Option<String> {
+    crate::plugins::resolve_cache_ttl(
+        harness_root,
+        &resolved.provider_id,
+        &resolved.canonical_id,
+        resolved.variant.as_deref(),
+    )
+}
+
 fn find_model<'a>(
     providers: &'a stark_config::ProvidersFile,
     provider_id: &str,
@@ -756,6 +765,7 @@ pub async fn decisions(
     let user = format!("Input:\n{evidence}");
     let affinity = session_model.unwrap_or("generate").to_string();
     let native_options = resolved_native_options(harness_root, &resolved);
+    let cache_ttl = resolved_cache_ttl(harness_root, &resolved);
     let session = ProviderSession {
         session_id: "generate",
         affinity: &affinity,
@@ -763,6 +773,7 @@ pub async fn decisions(
         max_tokens: None,
         text_verbosity: None,
         native: native_options.as_ref(),
+        cache_ttl: cache_ttl.as_deref(),
     };
     let completion = provider
         .complete_text_for_session(
@@ -954,6 +965,7 @@ pub async fn text(
     let provider = build_provider(harness_root, &resolved)?;
     let affinity = session_model.unwrap_or("generate").to_string();
     let native_options = resolved_native_options(harness_root, &resolved);
+    let cache_ttl = resolved_cache_ttl(harness_root, &resolved);
     let session = ProviderSession {
         session_id: "generate",
         affinity: &affinity,
@@ -961,6 +973,7 @@ pub async fn text(
         max_tokens: None,
         text_verbosity: None,
         native: native_options.as_ref(),
+        cache_ttl: cache_ttl.as_deref(),
     };
     let completion = provider
         .complete_text_for_session(&[ChatMessage::user(prompt.to_string())], 0.0, session)

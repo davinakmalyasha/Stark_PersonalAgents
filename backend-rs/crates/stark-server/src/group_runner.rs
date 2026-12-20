@@ -153,6 +153,12 @@ pub(crate) async fn run_group_planner(state: ServerState, groups: GroupStore, pr
         &agent.model,
         None,
     );
+    let cache_ttl = stark_core::plugins::resolve_cache_ttl(
+        &state.harness_root,
+        &agent.provider,
+        &agent.model,
+        None,
+    );
     let session = ProviderSession {
         session_id: &session_key,
         affinity: &session_key,
@@ -160,6 +166,7 @@ pub(crate) async fn run_group_planner(state: ServerState, groups: GroupStore, pr
         max_tokens: None,
         text_verbosity: None,
         native: native_options.as_ref(),
+        cache_ttl: cache_ttl.as_deref(),
     };
     let messages = vec![
         ChatMessage::system(

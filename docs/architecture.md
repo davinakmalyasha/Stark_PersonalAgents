@@ -255,10 +255,18 @@ effort; default `max_tokens` 32000). Model and selected-variant `settings`
 from `providers.json` resolve to each request's `native` provider options
 across the main run loop, title generation, compaction summaries, generate
 helpers, Code Mode `llm()`, warming pings, group planning, and session
-summarize; Anthropic decodes its typed options (`thinking`, `effort`, `output_config`,
-`contextManagement`, cache/metadata/container/service-tier/speed/geo) and
-passes unknown native keys through at the top level as upstream `withNative`
-does. Its stream parser maps
+summarize, while model-level `settings.cache.ttl` flows as the request cache
+TTL across the same flows. Anthropic decodes its typed options (`thinking`,
+`effort`, `output_config`, `contextManagement`,
+cache/metadata/container/service-tier/speed/geo) and passes unknown native keys
+through at the top level as upstream `withNative` does. Its request cache
+policy defaults to upstream `"auto"`: Anthropic `cache_control` markers are
+allocated in tools -> system -> messages order (last tool, system boundaries,
+conversation tail), and Bedrock emits positional `cachePoint` markers for
+cache-capable Claude model ids; both cap at four breakpoints and carry the
+request TTL resolved from model `settings.cache.ttl` (variants cannot change
+it). Explicit per-part cache hints, hosted server tools, compaction blocks and
+mid-conversation tool updates remain unrepresented. Its stream parser maps
 text/thinking/tool deltas, merged usage, signatures/redacted thinking, error
 frames, and stop reasons into Stark's canonical provider events. Responses
 lowering uses developer messages for system text,
@@ -295,10 +303,11 @@ resolve from model native settings (`auth`, `region`, `profile`,
 `AWS_BEARER_TOKEN_BEDROCK`, `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`/
 `AWS_SESSION_TOKEN`, `AWS_REGION`/`AWS_DEFAULT_REGION`, and the shared
 credentials file; base URL `${AWS_REGION}` placeholders and the default
-regional endpoint resolve from the same region. CachePoint markers,
-toolChoice, S3 media, and web-identity/SSO/container/IMDS credential providers
-remain unrepresented. Unknown kinds are reported as config issues and fall
-back to OpenAI Chat.
+regional endpoint resolve from the same region. Automatic `cachePoint`
+markers follow the model-id capability policy with optional TTL; explicit
+cache hints/declared target opt-ins, `toolChoice`, S3 media, and
+web-identity/SSO/container/IMDS credential providers remain unrepresented.
+Unknown kinds are reported as config issues and fall back to OpenAI Chat.
 
 The desktop provider panel manages those saved keys through local-only
 `/api/provider/keys*` routes and reads OpenCode Go allowance from the official

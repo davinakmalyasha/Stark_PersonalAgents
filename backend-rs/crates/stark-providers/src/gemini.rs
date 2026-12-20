@@ -310,26 +310,41 @@ fn flush_tool_media(contents: &mut Vec<Value>, pending: &mut Vec<Value>) {
 }
 
 fn lower_media(image: &ImagePart) -> Result<Value, ProviderError> {
-    let raw = image.url.trim();
-    if let Some(rest) = raw.strip_prefix("data:") {
-        let (header, data) = rest.split_once(',').ok_or_else(|| {
-            invalid_request(
-                "Gemini requires inline media (bytes or base64); url sources must be materialized first",
-            )
-        })?;
-        let mime = header.split(';').next().unwrap_or_default();
-        if mime.is_empty() {
-            return Err(invalid_request(
-                "Gemini requires inline media (bytes or base64); url sources must be materialized first",
-            ));
+    let inline_required = || {
+        invalid_request(
+            "Gemini requires inline media (bytes or base64); url sources must be materialized first",
+        )
+    };
+    let mime = crate::image_effective_mime(image)
+        .filter(|mime| !mime.trim().is_empty())
+        .unwrap_or_else(|| "application/octet-stream".to_string());
+    let mime_lower = mime.to_ascii_lowercase();
+    if let Some(url) = crate::image_remote_url(image) {
+        let lower_url = url.to_ascii_lowercase();
+        // Gemini forwards HTTP(S) video URLs directly and addresses Google
+        // file references (`gs://`) as `fileData`; all other URL sources must
+        // be materialized inline first (upstream `mediaPart`).
+        let remote_video = mime_lower.starts_with("video/")
+            && (lower_url.starts_with("http://") || lower_url.starts_with("https://"));
+        if remote_video || lower_url.starts_with("gs://") {
+            return Ok(json!({
+                "fileData": {
+                    "mimeType": mime,
+                    "fileUri": url,
+                },
+            }));
         }
-        return Ok(json!({
-            "inlineData": {"mimeType": mime, "data": data},
-        }));
+        return Err(inline_required());
     }
-    Err(invalid_request(
-        "Gemini requires inline media (bytes or base64); url sources must be materialized first",
-    ))
+    let Some((_, data)) = crate::image_inline_parts(image) else {
+        return Err(inline_required());
+    };
+    Ok(json!({
+        "inlineData": {
+            "mimeType": mime,
+            "data": data,
+        },
+    }))
 }
 
 pub(crate) fn build_body(input: &RequestBody<'_>) -> Result<Value, ProviderError> {
@@ -1171,6 +1186,7 @@ mod tests {
             vec![ImagePart {
                 url: "data:image/png;base64,AAAA".to_string(),
                 note: "screen".to_string(),
+                mime_type: None,
                 native: None,
             }],
         )];
@@ -1199,6 +1215,7 @@ mod tests {
             vec![ImagePart {
                 url: "https://example.test/x.png".to_string(),
                 note: String::new(),
+                mime_type: None,
                 native: None,
             }],
         )];
@@ -2271,11 +2288,13 @@ mod tests {
                     ImagePart {
                         url: data_url("image/png", "AAECAw=="),
                         note: "pixel.png".to_string(),
+                        mime_type: None,
                         native: None,
                     },
                     ImagePart {
                         url: data_url("application/pdf", "JVBERi0xLjQ="),
                         note: String::new(),
+                        mime_type: None,
                         native: None,
                     },
                 ],
@@ -2338,6 +2357,7 @@ mod tests {
                 vec![ImagePart {
                     url: data_url("image/png", "AAECAw=="),
                     note: "pixel.png".to_string(),
+                    mime_type: None,
                     native: None,
                 }],
             ),
@@ -2397,6 +2417,7 @@ mod tests {
                 vec![ImagePart {
                     url: data_url("image/png", "AAEC"),
                     note: String::new(),
+                    mime_type: None,
                     native: None,
                 }],
             ),
@@ -2407,6 +2428,7 @@ mod tests {
                 vec![ImagePart {
                     url: data_url("image/jpeg", "/9j/"),
                     note: String::new(),
+                    mime_type: None,
                     native: None,
                 }],
             ),
@@ -2463,6 +2485,7 @@ mod tests {
                 vec![ImagePart {
                     url: data_url("image/png", "AAEC"),
                     note: String::new(),
+                    mime_type: None,
                     native: None,
                 }],
             ),
@@ -2523,6 +2546,7 @@ mod tests {
                 vec![ImagePart {
                     url: data_url("image/png", "AAEC"),
                     note: String::new(),
+                    mime_type: None,
                     native: None,
                 }],
             ),
@@ -2748,6 +2772,7 @@ mod tests {
                 images: vec![ImagePart {
                     url: "data:image/png;base64,AAECAw==".to_string(),
                     note: String::new(),
+                    mime_type: None,
                     native: Some(crate::NativeContent::new(
                         json!({"thoughtSignature": "sig_1"}),
                         "google",
@@ -2783,6 +2808,72 @@ mod tests {
                     },
                 ],
             })
+        );
+    }
+
+    #[test]
+    fn lowers_remote_video_file_data_and_mime_overrides() {
+        let config = test_config("google", "gemini-3-flash-preview");
+        let messages = vec![ChatMessage::user_with_images(
+            "",
+            vec![
+                ImagePart {
+                    url: "https://example.test/clip.mp4".to_string(),
+                    note: String::new(),
+                    mime_type: Some("video/mp4".to_string()),
+                    native: None,
+                },
+                ImagePart {
+                    url: "gs://example-bucket/clip.mov".to_string(),
+                    note: String::new(),
+                    mime_type: Some("video/quicktime".to_string()),
+                    native: None,
+                },
+                ImagePart {
+                    url: "data:image/png;base64,AAAA".to_string(),
+                    note: String::new(),
+                    mime_type: Some("audio/wav".to_string()),
+                    native: None,
+                },
+            ],
+        )];
+        let build = |messages: &[ChatMessage]| {
+            build_body(&RequestBody {
+                config: &config,
+                messages,
+                tools: &[],
+                temperature: 0.0,
+                effort: None,
+                max_output_tokens: None,
+                native: None,
+            })
+        };
+        let body = build(&messages).unwrap();
+        assert_eq!(
+            body["contents"],
+            json!([{
+                "role": "user",
+                "parts": [
+                    {"fileData": {"mimeType": "video/mp4", "fileUri": "https://example.test/clip.mp4"}},
+                    {"fileData": {"mimeType": "video/quicktime", "fileUri": "gs://example-bucket/clip.mov"}},
+                    {"inlineData": {"mimeType": "audio/wav", "data": "AAAA"}},
+                ],
+            }])
+        );
+
+        let remote_image = vec![ChatMessage::user_with_images(
+            "",
+            vec![ImagePart {
+                url: "https://example.test/image.png".to_string(),
+                note: String::new(),
+                mime_type: Some("image/png".to_string()),
+                native: None,
+            }],
+        )];
+        let error = build(&remote_image).unwrap_err();
+        assert!(
+            error.to_string().contains("requires inline media"),
+            "{error}"
         );
     }
 }

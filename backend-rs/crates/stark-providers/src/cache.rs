@@ -452,6 +452,7 @@ mod tests {
                 vec![ImagePart {
                     url: "data:image/png;base64,AA==".to_string(),
                     note: String::new(),
+                    mime_type: None,
                     native: None,
                 }],
             ),

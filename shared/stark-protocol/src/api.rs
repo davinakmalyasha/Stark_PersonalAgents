@@ -58,6 +58,9 @@ pub struct RunImage {
     pub url: String,
     #[serde(default)]
     pub note: String,
+    /// Declared media MIME for remote references and tool-file payloads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
 }
 
 /// `POST /api/chats/{chat_id}/run` body.

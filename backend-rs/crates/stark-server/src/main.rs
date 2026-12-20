@@ -3235,10 +3235,14 @@ Attached files:
     let run_images: Vec<ImagePart> =
         stark_tools::collect_inline_images(&[upload_root, screen_root], &request.attachments)
             .into_iter()
-            .map(|image| ImagePart {
-                url: image.data_url(),
-                note: image.name,
-                native: None,
+            .map(|image| {
+                let mime_type = Some(image.mime.clone());
+                ImagePart {
+                    url: image.data_url(),
+                    note: image.name,
+                    mime_type,
+                    native: None,
+                }
             })
             .collect();
     let root_access = agent_access_for(&agent, 0, false);
@@ -4165,6 +4169,7 @@ fn spawn_follow_up_run_input(
             .map(|image| ImagePart {
                 url: image.url.clone(),
                 note: image.note.clone(),
+                mime_type: image.mime_type.clone(),
                 native: None,
             })
             .collect(),
@@ -10536,6 +10541,7 @@ async fn session_generate_handler(
             images.push(ImagePart {
                 url: format!("data:{};base64,{}", file.mime(), file.data_b64()),
                 note: name.to_string(),
+                mime_type: Some(file.mime().to_string()),
                 native: None,
             });
         }

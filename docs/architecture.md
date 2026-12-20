@@ -247,7 +247,10 @@ A provider entry's `kind` selects its wire protocol: `openai-compatible`
 `anthropic-compatible`, `anthropic-messages`, or `messages` speak plain
 HTTP+SSE Anthropic Messages; `openai-responses` (or `responses`) speaks the
 OpenAI Responses API at `/responses`. Anthropic lowering follows upstream request
-shapes (system blocks, tool_use/tool_result lowering, media blocks, adaptive
+shapes (system blocks, tool_use/tool_result lowering, media blocks with
+declared MIME, remote image/PDF URLs, inline/URL videos, and native media
+options such as `file_id`, `title`, `context`, `citations` and
+`transformations`, adaptive
 thinking for Claude 4.6+ effort models, explicit budgeted thinking for Claude
 3.7/4.x models and native `thinking` options with budget fitting to half
 `max_tokens`, block-binding defaults for Claude 5.1+, and `output_config`
@@ -292,8 +295,11 @@ management and persistent-reasoning body shape), request generation options
 (`top_p`, `presence_penalty`, `frequency_penalty`) and `toolChoice` from model
 native settings, provider-executed hosted tool items (web search, file search,
 code interpreter, MCP, computer use, image generation and hosted clock helpers)
-with native item replay or portable content fallback, generated assistant
-media replay as portable image input, and maps `response.*` item and
+with native item replay or portable content fallback, upstream media lowering
+(`input_image`, `input_file`/`file_url`, `input_audio` including PCM format,
+`input_video`, declared MIME/raw-base64 decoding, filename defaults and native
+`detail` metadata, plus xAI video file lowering), generated assistant media
+replay as portable image input, and maps `response.*` item and
 tool-argument deltas, merged usage, errors and completed/incomplete stop
 reasons into the same canonical events. Reasoning
 parts persist their flat provider-native replay state in rollouts and history
@@ -301,7 +307,9 @@ and are replayed only for the producing provider/model/route (upstream
 `canReplay`); OpenAI Chat replays readable reasoning as `reasoning_content`
 and applies native Chat options (custom reasoning effort strings, verbosity,
 service tier, parallel tool calls only with active tools, metadata, safety
-identifier, and `store` only on OpenAI/Azure hosts), generation options
+identifier, and `store` only on OpenAI/Azure hosts), media lowering
+(`input_audio` with base64 payload and format name, inline PDF `file` parts,
+image/video URLs, and unsupported-type rejection), generation options
 (`top_p`, penalties, `seed`, `stop`) and `toolChoice` (only with active tools),
 request cache TTL as
 `prompt_cache_options`/`prompt_cache_retention` on routes without explicit
@@ -309,9 +317,10 @@ markers, affinity `prompt_cache_key` on affinity-capable provider routes, and
 gateway inline `cache_control` markers (DigitalOcean, OpenRouter/Vercel
 Anthropic aliases, and Qwen system/message targets without tool markers).
 `gemini` (or `google`) speaks Google's `:streamGenerateContent?alt=sse` API with
-`x-goog-api-key`, `systemInstruction`, inline media, function declarations and
-responses (including tool-result media nested in function-response parts on
-Gemini 3 and hoisted legacy media turns on Gemini 2.5), Gemini effort
+`x-goog-api-key`, `systemInstruction`, inline media with declared MIME,
+remote HTTP(S) video and `gs://` `fileData` references, function declarations
+and responses (including tool-result media nested in function-response parts
+on Gemini 3 and hoisted legacy media turns on Gemini 2.5), Gemini effort
 `thinkingConfig`, native generation options
 (`cachedContent`, `safetySettings`, `serviceTier`, budget-fitted
 `thinkingConfig`, `toolChoice` function-calling modes, standard generation
@@ -329,7 +338,8 @@ function calls while leaving unsigned siblings after a signed parallel call
 unmarked. `amazon-bedrock` (or `bedrock`) speaks Bedrock Converse at
 `/model/{modelId}/converse-stream` with bearer-token or SigV4 auth, binary AWS
 event-stream framing (length/CRC validation and split frames), system/message
-lowering, media/documents, tool replay normalization, adaptive and budgeted
+lowering, inline media/documents, S3 audio/video media references, tool
+replay normalization, adaptive and budgeted
 Claude thinking with block-binding beta fields, and reasoning
 signature/redacted replay. Bedrock auth mode, region and static credentials
 resolve from model native settings (`auth`, `region`, `profile`,
@@ -343,9 +353,13 @@ options and `toolChoice` lower from model native settings (`topP` and
 `stopSequences` in `inferenceConfig`, `top_k` in
 `additionalModelRequestFields`, and Converse `toolConfig.toolChoice` with
 `none` omitting the choice while keeping tools). Explicit cache
-hints/declared target opt-ins, S3 media, and
+hints/declared target opt-ins and
 web-identity/SSO/container/IMDS credential providers remain unrepresented.
 Unknown kinds are reported as config issues and fall back to OpenAI Chat.
+
+`ImagePart` carries an optional declared `mime_type` (persisted in history,
+rollout and run-image payloads) that overrides a data URL's prefix and types
+remote references; core externalization records it in media blocks.
 
 The desktop provider panel manages those saved keys through local-only
 `/api/provider/keys*` routes and reads OpenCode Go allowance from the official

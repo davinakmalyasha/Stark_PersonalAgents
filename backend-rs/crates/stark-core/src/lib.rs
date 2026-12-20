@@ -3187,6 +3187,7 @@ async fn run_agent_inner(
                 vec![ImagePart {
                     url: image.url,
                     note: image.note,
+                    mime_type: None,
                     native: None,
                 }],
             ));
@@ -5170,6 +5171,7 @@ async fn run_agent_inner(
                 .map(|image| ImagePart {
                     url: image.url,
                     note: image.note,
+                    mime_type: None,
                     native: None,
                 })
                 .collect();
@@ -5812,23 +5814,30 @@ async fn externalize_user_images(
         }
         part
     };
+    fn data_url_mime(url: &str) -> Option<&str> {
+        url.strip_prefix("data:").and_then(|rest| {
+            let header = rest.split_once(',')?.0;
+            Some(
+                header
+                    .trim_end_matches(";base64")
+                    .split(';')
+                    .next()
+                    .unwrap_or_default(),
+            )
+        })
+    }
+    fn effective_mime(image: &ImagePart) -> Option<&str> {
+        image
+            .mime_type
+            .as_deref()
+            .filter(|mime| !mime.trim().is_empty())
+            .or_else(|| data_url_mime(&image.url))
+    }
     if images.is_empty() || !stark_config::flags::enabled("media_blob") {
         return (
             images
                 .iter()
-                .map(|image| {
-                    let mime = image.url.strip_prefix("data:").and_then(|rest| {
-                        let header = rest.split_once(',')?.0;
-                        Some(
-                            header
-                                .trim_end_matches(";base64")
-                                .split(';')
-                                .next()
-                                .unwrap_or_default(),
-                        )
-                    });
-                    part(&image.url, mime, &image.note)
-                })
+                .map(|image| part(&image.url, effective_mime(image), &image.note))
                 .collect(),
             Vec::new(),
         );
@@ -5846,7 +5855,7 @@ async fn externalize_user_images(
                 .all(|ch| ch.is_ascii_digit() || ('a'..='f').contains(&ch))
         {
             hashes.push(hash.to_string());
-            stored.push(part(&image.url, None, &image.note));
+            stored.push(part(&image.url, effective_mime(image), &image.note));
             continue;
         }
         let parsed = image.url.strip_prefix("data:").and_then(|rest| {
@@ -5855,10 +5864,15 @@ async fn externalize_user_images(
                 .ends_with(";base64")
                 .then(|| (header.trim_end_matches(";base64"), data))
         });
-        let Some((mime, data)) = parsed else {
-            stored.push(part(&image.url, None, &image.note));
+        let Some((url_mime, data)) = parsed else {
+            stored.push(part(&image.url, effective_mime(image), &image.note));
             continue;
         };
+        let mime = image
+            .mime_type
+            .as_deref()
+            .filter(|mime| !mime.trim().is_empty())
+            .unwrap_or(url_mime);
         if matches!(mime, "text/plain" | "application/x-directory") {
             stored.push(part(&image.url, Some(mime), &image.note));
             continue;
@@ -5892,6 +5906,7 @@ fn run_input_images(input: &RunInput) -> Vec<ImagePart> {
         .map(|image| ImagePart {
             url: image.url.clone(),
             note: image.note.clone(),
+            mime_type: image.mime_type.clone(),
             native: None,
         })
         .collect()
@@ -9841,6 +9856,7 @@ return await tools.read({ file_path: "a.txt" })"#;
             images: vec![ImagePart {
                 url: data_url.clone(),
                 note: "shot".to_string(),
+                mime_type: None,
                 native: None,
             }],
             provider,
@@ -9902,6 +9918,21 @@ return await tools.read({ file_path: "a.txt" })"#;
         assert_eq!(user_images.len(), 1, "{entries:?}");
         assert_eq!(user_images[0].url, data_url);
         assert_eq!(user_images[0].note, "shot");
+    }
+
+    #[tokio::test]
+    async fn declared_media_mime_overrides_data_url_prefix_when_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChatStore::open(dir.path()).await.unwrap();
+        let images = vec![ImagePart {
+            url: "data:image/png;base64,AAAA".to_string(),
+            note: "clip.mov".to_string(),
+            mime_type: Some("video/quicktime".to_string()),
+            native: None,
+        }];
+        let (parts, _) = externalize_user_images(&store, &images).await;
+        assert_eq!(parts[0]["mime"], json!("video/quicktime"));
+        assert_eq!(parts[0]["note"], json!("clip.mov"));
     }
 
     #[tokio::test]

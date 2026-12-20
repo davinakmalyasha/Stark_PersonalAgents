@@ -511,10 +511,110 @@ pub struct ImagePart {
     pub url: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub note: String,
+    /// Declared media type (upstream `MediaPart.media.mediaType`). A tool-file
+    /// MIME declaration wins over a data URL's own prefix, and remote `url`
+    /// sources need it because the URI carries no format. Existing serialized
+    /// parts omit it and fall back to the data URL prefix.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
     /// Provider-native replay metadata for an assistant-generated media part
     /// (e.g. Gemini `thoughtSignature`). Never serialized on wire images.
     #[serde(skip)]
     pub native: Option<NativeContent>,
+}
+
+impl ImagePart {
+    pub fn new(url: impl Into<String>, note: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            note: note.into(),
+            mime_type: None,
+            native: None,
+        }
+    }
+
+    pub fn with_mime_type(mut self, mime: impl Into<String>) -> Self {
+        self.mime_type = Some(mime.into());
+        self
+    }
+}
+
+/// Parse upstream `Media.parseDataUrl`: `data:<mime>(;...)*;base64,<payload>`.
+pub(crate) fn parse_data_url(url: &str) -> Option<(&str, &str)> {
+    let url = url.trim();
+    if !url
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:"))
+    {
+        return None;
+    }
+    let rest = &url[5..];
+    let (header, data) = rest.split_once(',')?;
+    let mut segments = header.split(';');
+    let mime = segments.next()?.trim();
+    if mime.is_empty() || !segments.any(|part| part.trim().eq_ignore_ascii_case("base64")) {
+        return None;
+    }
+    Some((mime, data))
+}
+
+/// Effective media type of an `ImagePart`: a declared `mime_type` wins over a
+/// data URL's own prefix, matching upstream `Media.fromToolFile`.
+pub(crate) fn image_effective_mime(image: &ImagePart) -> Option<String> {
+    if let Some(mime) = image
+        .mime_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|mime| !mime.is_empty())
+    {
+        return Some(mime.to_string());
+    }
+    parse_data_url(&image.url).map(|(mime, _)| mime.to_string())
+}
+
+/// Inline bytes as base64 for a data URL or raw base64 with a declared MIME.
+pub(crate) fn image_inline_parts(image: &ImagePart) -> Option<(String, String)> {
+    let url = image.url.trim();
+    if let Some((mime, data)) = parse_data_url(url) {
+        let mime = image
+            .mime_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|mime| !mime.is_empty())
+            .unwrap_or(mime);
+        return Some((mime.to_string(), data.to_string()));
+    }
+    if let Some(mime) = image
+        .mime_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|mime| !mime.is_empty())
+        && !url.is_empty()
+        && !url.contains("://")
+        && !url
+            .get(..5)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:"))
+    {
+        return Some((mime.to_string(), url.to_string()));
+    }
+    None
+}
+
+/// Remote `url` source (upstream `Media.Asset.source.type == "url"`).
+pub(crate) fn image_remote_url(image: &ImagePart) -> Option<String> {
+    let url = image.url.trim();
+    if url.is_empty() || parse_data_url(url).is_some() {
+        return None;
+    }
+    if url.contains("://") || url.starts_with("http://") || url.starts_with("https://") {
+        return Some(url.to_string());
+    }
+    None
+}
+
+/// Upstream `Asset.inline().dataUrl`: lowercased media type, base64 payload.
+pub(crate) fn normalized_data_url(mime: &str, data: &str) -> String {
+    format!("data:{};base64,{}", mime.to_ascii_lowercase(), data)
 }
 
 /// One timed transcription segment or word (upstream
@@ -2130,13 +2230,123 @@ fn freeform_raw(input: &Value, header: Option<&str>, custom: &FreeformCustom) ->
     format!("{FREEFORM_PREFIX} {{{options}}}\n{value}")
 }
 
+fn openai_chat_invalid_request(message: impl Into<String>) -> ProviderError {
+    ProviderError::HttpStatus {
+        status: 400,
+        body: message.into(),
+        retry_after: None,
+    }
+}
+
+fn openai_chat_inline_required() -> ProviderError {
+    openai_chat_invalid_request(
+        "OpenAI Chat requires inline media (bytes or base64); url sources must be materialized first",
+    )
+}
+
+fn openai_chat_audio_format(mime: &str) -> String {
+    let lower = mime.to_ascii_lowercase();
+    let subtype = lower.strip_prefix("audio/").unwrap_or(&lower);
+    let subtype = subtype.split(';').next().unwrap_or_default().trim();
+    let subtype = subtype.strip_prefix("x-").unwrap_or(subtype);
+    match subtype {
+        "mpeg" => "mp3".to_string(),
+        "wave" | "vnd.wave" => "wav".to_string(),
+        _ => subtype.to_string(),
+    }
+}
+
+/// Upstream OpenAI Chat `lowerMedia`: audio uses `input_audio` with base64
+/// payload and format name, PDFs use inline `file` parts, image/video URLs use
+/// `image_url`/`video_url`, and other media types are rejected.
+fn lower_openai_chat_media(image: &ImagePart) -> Result<Value, ProviderError> {
+    let mime = crate::image_effective_mime(image)
+        .filter(|mime| !mime.trim().is_empty())
+        .unwrap_or_else(|| "application/octet-stream".to_string());
+    let lower = mime.to_ascii_lowercase();
+    if lower.starts_with("audio/") {
+        let Some((inline_mime, data)) = crate::image_inline_parts(image) else {
+            return Err(openai_chat_inline_required());
+        };
+        return Ok(json!({
+            "type": "input_audio",
+            "input_audio": {
+                "data": data,
+                "format": openai_chat_audio_format(&inline_mime),
+            },
+        }));
+    }
+    if lower == "application/pdf" {
+        let Some((inline_mime, data)) = crate::image_inline_parts(image) else {
+            return Err(openai_chat_inline_required());
+        };
+        let filename = if image.note.is_empty() {
+            "document.pdf"
+        } else {
+            image.note.as_str()
+        };
+        return Ok(json!({
+            "type": "file",
+            "file": {
+                "filename": filename,
+                "file_data": crate::normalized_data_url(&inline_mime, &data),
+            },
+        }));
+    }
+    let is_image = lower.starts_with("image/");
+    let is_video = lower.starts_with("video/");
+    if !is_image && !is_video {
+        return Err(openai_chat_invalid_request(format!(
+            "OpenAI Chat does not support media type {mime}"
+        )));
+    }
+    let url = if let Some(url) = crate::image_remote_url(image) {
+        url
+    } else if let Some((inline_mime, data)) = crate::image_inline_parts(image) {
+        crate::normalized_data_url(&inline_mime, &data)
+    } else {
+        return Err(openai_chat_inline_required());
+    };
+    if is_video {
+        Ok(json!({"type": "video_url", "video_url": {"url": url}}))
+    } else {
+        Ok(json!({"type": "image_url", "image_url": {"url": url}}))
+    }
+}
+
+fn lower_openai_chat_messages(messages: &[ChatMessage]) -> Result<Value, ProviderError> {
+    let mut value = serde_json::to_value(messages).map_err(ProviderError::from)?;
+    let Some(items) = value.as_array_mut() else {
+        return Ok(value);
+    };
+    for (item, original) in items.iter_mut().zip(messages) {
+        if original.images.is_empty() {
+            continue;
+        }
+        let Some(content) = item.get_mut("content").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        let mut images = original.images.iter();
+        for part in content.iter_mut() {
+            if part.get("type").and_then(Value::as_str) != Some("image_url") {
+                continue;
+            }
+            let Some(image) = images.next() else {
+                break;
+            };
+            *part = lower_openai_chat_media(image)?;
+        }
+    }
+    Ok(value)
+}
+
 fn freeform_messages(
     messages: &[ChatMessage],
     customs: &std::collections::HashMap<String, FreeformCustom>,
-) -> Value {
-    let mut value = serde_json::to_value(messages).unwrap_or_else(|_| Value::Array(Vec::new()));
+) -> Result<Value, ProviderError> {
+    let mut value = lower_openai_chat_messages(messages)?;
     let Some(items) = value.as_array_mut() else {
-        return value;
+        return Ok(value);
     };
     for message in items {
         if message.get("role").and_then(Value::as_str) != Some("assistant") {
@@ -2188,7 +2398,7 @@ fn freeform_messages(
             });
         }
     }
-    value
+    Ok(value)
 }
 
 /// OpenCode's OpenAI Chat lowering for chronological `Message.system(...)`
@@ -3352,10 +3562,9 @@ impl Provider {
                 customs = converted_customs;
                 freeform = !customs.is_empty();
                 let mut outgoing_messages = if freeform {
-                    freeform_messages(messages, &customs)
+                    freeform_messages(messages, &customs)?
                 } else {
-                    let mut value =
-                        serde_json::to_value(messages).unwrap_or_else(|_| Value::Array(Vec::new()));
+                    let mut value = lower_openai_chat_messages(messages)?;
                     freeform_strip_headers(&mut value);
                     value
                 };
@@ -4224,6 +4433,7 @@ mod tests {
             vec![ImagePart {
                 url: "data:image/png;base64,AAAA".to_string(),
                 note: "screen".to_string(),
+                mime_type: None,
                 native: None,
             }],
         );
@@ -4896,7 +5106,7 @@ mod tests {
         )];
         let customs =
             std::collections::HashMap::from([("apply_patch".to_string(), patch_custom())]);
-        let value = freeform_messages(&messages, &customs);
+        let value = freeform_messages(&messages, &customs).unwrap();
         assert_eq!(
             value[0]["tool_calls"][0],
             json!({
@@ -5041,7 +5251,7 @@ x"
                 r#"{"code":"x","timeout":1,"background":true}"#,
             )],
         )];
-        let value = freeform_messages(&messages, &execute_customs());
+        let value = freeform_messages(&messages, &execute_customs()).unwrap();
         let expected_input = "// @options: {\"timeout\":1,\"background\":true}
 "
         .to_string()
@@ -5374,6 +5584,7 @@ x"
                 vec![ImagePart {
                     url: "data:image/png;base64,AA==".to_string(),
                     note: String::new(),
+                    mime_type: None,
                     native: None,
                 }],
             ),
@@ -6092,6 +6303,110 @@ x"
                 "text": "Reply",
                 "cache_control": {"type": "ephemeral"},
             }])
+        );
+    }
+
+    #[test]
+    fn openai_chat_lowers_media_kinds_files_audio_and_video() {
+        let messages = vec![ChatMessage::user_with_images(
+            "files",
+            vec![
+                ImagePart {
+                    url: "data:application/pdf;base64,JVBERi0xLjQ=".to_string(),
+                    note: "report.pdf".to_string(),
+                    mime_type: None,
+                    native: None,
+                },
+                ImagePart {
+                    url: "data:audio/x-wav;base64,UklGRg==".to_string(),
+                    note: String::new(),
+                    mime_type: None,
+                    native: None,
+                },
+                ImagePart {
+                    url: "data:image/png;base64,SUQz".to_string(),
+                    note: String::new(),
+                    mime_type: Some("audio/mpeg".to_string()),
+                    native: None,
+                },
+                ImagePart {
+                    url: "SUQz".to_string(),
+                    note: String::new(),
+                    mime_type: Some("audio/mp3".to_string()),
+                    native: None,
+                },
+                ImagePart {
+                    url: "https://example.test/x.png".to_string(),
+                    note: String::new(),
+                    mime_type: Some("image/png".to_string()),
+                    native: None,
+                },
+                ImagePart {
+                    url: "https://example.test/clip.mp4".to_string(),
+                    note: String::new(),
+                    mime_type: Some("video/mp4".to_string()),
+                    native: None,
+                },
+            ],
+        )];
+        let value = lower_openai_chat_messages(&messages).unwrap();
+        assert_eq!(
+            value[0]["content"],
+            json!([
+                {"type": "text", "text": "files\n- report.pdf"},
+                {
+                    "type": "file",
+                    "file": {
+                        "filename": "report.pdf",
+                        "file_data": "data:application/pdf;base64,JVBERi0xLjQ=",
+                    },
+                },
+                {
+                    "type": "input_audio",
+                    "input_audio": {"data": "UklGRg==", "format": "wav"},
+                },
+                {
+                    "type": "input_audio",
+                    "input_audio": {"data": "SUQz", "format": "mp3"},
+                },
+                {
+                    "type": "input_audio",
+                    "input_audio": {"data": "SUQz", "format": "mp3"},
+                },
+                {"type": "image_url", "image_url": {"url": "https://example.test/x.png"}},
+                {"type": "video_url", "video_url": {"url": "https://example.test/clip.mp4"}},
+            ])
+        );
+
+        let remote_audio = lower_openai_chat_messages(&[ChatMessage::user_with_images(
+            "",
+            vec![ImagePart {
+                url: "https://example.test/interview.wav".to_string(),
+                note: String::new(),
+                mime_type: Some("audio/wav".to_string()),
+                native: None,
+            }],
+        )])
+        .unwrap_err();
+        assert!(
+            remote_audio.to_string().contains("requires inline media"),
+            "{remote_audio}"
+        );
+        let unsupported = lower_openai_chat_messages(&[ChatMessage::user_with_images(
+            "",
+            vec![ImagePart {
+                url: "data:text/plain;base64,aGk=".to_string(),
+                note: String::new(),
+                mime_type: None,
+                native: None,
+            }],
+        )])
+        .unwrap_err();
+        assert!(
+            unsupported
+                .to_string()
+                .contains("does not support media type text/plain"),
+            "{unsupported}"
         );
     }
 }

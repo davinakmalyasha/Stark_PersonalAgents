@@ -10,9 +10,11 @@
 //! allowed tools, context management and persistent-reasoning body shape),
 //! provider-executed hosted tool items (web search, file search, code
 //! interpreter, MCP, computer use, image generation and hosted clock helpers)
-//! with native item replay/portable content fallback, and generated assistant
-//! media replay as portable image input. Namespaces, async tools and
-//! compaction checkpoints are not yet represented by Stark's `ChatMessage`.
+//! with native item replay/portable content fallback, upstream media lowering
+//! (`input_image`, `input_file`, `input_audio`, `input_video` plus native
+//! detail metadata), and generated assistant media replay as portable image
+//! input. Namespaces, async tools and compaction checkpoints are not yet
+//! represented by Stark's `ChatMessage`.
 
 use std::collections::{HashMap, HashSet};
 
@@ -444,7 +446,7 @@ pub(crate) fn build_body(input: &RequestBody<'_>) -> Result<Value, ProviderError
                     content.push(json!({"type": "input_text", "text": text}));
                 }
                 for image in &message.images {
-                    content.push(lower_image_part(image));
+                    content.push(lower_image_part(image, input.config)?);
                 }
                 if !content.is_empty() {
                     items.push(json!({
@@ -498,13 +500,13 @@ pub(crate) fn build_body(input: &RequestBody<'_>) -> Result<Value, ProviderError
                     items.push(json!({
                         "type": "message",
                         "role": "user",
-                        "content": [lower_image_part(image)],
+                        "content": [lower_image_part(image, input.config)?],
                     }));
                 }
                 if let Some(calls) = &message.tool_calls {
                     for call in calls {
                         if call.provider_executed {
-                            lower_hosted_tool_call(call, input, &mut items);
+                            lower_hosted_tool_call(call, input, &mut items)?;
                             continue;
                         }
                         let raw = call.function.arguments.trim();
@@ -856,10 +858,44 @@ fn hosted_tool_result_text(result: &HostedToolResult) -> String {
     result.content.to_string()
 }
 
-fn lower_hosted_tool_result_content(content: &Value, out: &mut Vec<Value>) {
+fn responses_media_detail(
+    image: &crate::ImagePart,
+    config: &ProviderConfig,
+) -> Result<Option<String>, ProviderError> {
+    let key = crate::metadata_key(ProviderProtocol::OpenAiResponses, config);
+    let Some(native) = image
+        .native
+        .as_ref()
+        .filter(|native| native.can_replay(config, &key))
+        .and_then(|native| native.native.as_ref())
+        .and_then(Value::as_object)
+    else {
+        return Ok(None);
+    };
+    match native.get("detail") {
+        None => Ok(None),
+        Some(Value::String(detail)) => Ok(Some(detail.clone())),
+        Some(_) => Err(invalid_request(
+            "OpenAI Responses media detail must be a string",
+        )),
+    }
+}
+
+fn is_xai_responses(config: &ProviderConfig) -> bool {
+    matches!(
+        config.mode.to_ascii_lowercase().as_str(),
+        "xai" | "x-ai" | "xai-responses"
+    )
+}
+
+fn lower_hosted_tool_result_content(
+    content: &Value,
+    config: &ProviderConfig,
+    out: &mut Vec<Value>,
+) -> Result<(), ProviderError> {
     let Some(items) = content.as_array() else {
         out.push(json!({"type": "input_text", "text": content.to_string()}));
-        return;
+        return Ok(());
     };
     for item in items {
         match item.get("type").and_then(Value::as_str) {
@@ -869,22 +905,35 @@ fn lower_hosted_tool_result_content(content: &Value, out: &mut Vec<Value>) {
                 }
             }
             Some("file") => {
-                let uri = item.get("uri").and_then(Value::as_str).unwrap_or_default();
                 let image = crate::ImagePart {
-                    url: uri.to_string(),
-                    note: String::new(),
+                    url: item
+                        .get("uri")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    note: item
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    mime_type: item.get("mime").and_then(Value::as_str).map(str::to_string),
                     native: None,
                 };
-                out.push(lower_image_part(&image));
+                out.push(lower_image_part(&image, config)?);
             }
             _ => out.push(json!({"type": "input_text", "text": item.to_string()})),
         }
     }
+    Ok(())
 }
 
-fn lower_hosted_tool_call(call: &ToolCall, input: &RequestBody<'_>, items: &mut Vec<Value>) {
+fn lower_hosted_tool_call(
+    call: &ToolCall,
+    input: &RequestBody<'_>,
+    items: &mut Vec<Value>,
+) -> Result<(), ProviderError> {
     let Some(result) = call.hosted_result.as_deref() else {
-        return;
+        return Ok(());
     };
     let expected_id = result
         .native
@@ -902,11 +951,11 @@ fn lower_hosted_tool_call(call: &ToolCall, input: &RequestBody<'_>, items: &mut 
         && item.get("id").and_then(Value::as_str) == expected_id
     {
         items.push(Value::Object(item.clone()));
-        return;
+        return Ok(());
     }
     let content = if result.result_type.as_deref() == Some("content") {
         let mut lowered = Vec::new();
-        lower_hosted_tool_result_content(&result.content, &mut lowered);
+        lower_hosted_tool_result_content(&result.content, input.config, &mut lowered)?;
         lowered
     } else {
         vec![json!({
@@ -915,54 +964,98 @@ fn lower_hosted_tool_call(call: &ToolCall, input: &RequestBody<'_>, items: &mut 
         })]
     };
     items.push(json!({"type": "message", "role": "user", "content": content}));
+    Ok(())
 }
 
-fn lower_image_part(image: &crate::ImagePart) -> Value {
-    let url = image.url.trim();
-    if let Some(rest) = url.strip_prefix("data:") {
-        let mime = rest
-            .split([';', ','])
-            .next()
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        if mime.starts_with("video/") {
-            return json!({"type": "input_video", "video_url": url});
+fn lower_image_part(
+    image: &crate::ImagePart,
+    config: &ProviderConfig,
+) -> Result<Value, ProviderError> {
+    let inline_required = |route: &str| {
+        invalid_request(format!(
+            "{route} requires inline media (bytes or base64); url sources must be materialized first"
+        ))
+    };
+    let mime = crate::image_effective_mime(image)
+        .filter(|mime| !mime.trim().is_empty())
+        .unwrap_or_else(|| "application/octet-stream".to_string());
+    let lower_mime = mime.to_ascii_lowercase();
+    let inline = crate::image_inline_parts(image)
+        .map(|(mime, data)| crate::normalized_data_url(&mime, &data));
+    let remote = crate::image_remote_url(image);
+
+    if lower_mime.starts_with("audio/")
+        && let Some(data_url) = &inline
+    {
+        let mut item = json!({"type": "input_audio", "audio_url": data_url});
+        if lower_mime == "audio/pcm" {
+            item["format"] = json!({"type": "audio/pcm"});
         }
-        if mime.starts_with("audio/") {
-            return json!({"type": "input_audio", "audio_url": url});
-        }
-        if mime == "application/pdf" {
-            return json!({
+        return Ok(item);
+    }
+
+    if is_xai_responses(config) && lower_mime.starts_with("video/") {
+        let filename = if image.note.is_empty() {
+            "file"
+        } else {
+            image.note.as_str()
+        };
+        if let Some(url) = remote.as_deref() {
+            return Ok(json!({
                 "type": "input_file",
-                "filename": "document.pdf",
-                "file_data": url,
-            });
+                "filename": filename,
+                "file_url": url,
+            }));
         }
-        if mime.starts_with("image/") {
-            return json!({
-                "type": "input_image",
-                "image_url": url,
-                "detail": "auto",
-            });
+        if let Some(data_url) = inline.as_deref() {
+            return Ok(json!({
+                "type": "input_file",
+                "filename": filename,
+                "file_data": data_url,
+            }));
         }
-        return json!({
+        return Err(inline_required("xAI Responses"));
+    }
+
+    let detail = responses_media_detail(image, config)?;
+    let location = match (remote, inline) {
+        (Some(url), _) => url,
+        (None, Some(data_url)) => data_url,
+        (None, None) => return Err(inline_required("OpenAI Responses")),
+    };
+    if !lower_mime.starts_with("image/") {
+        if lower_mime.starts_with("video/") {
+            return Ok(json!({"type": "input_video", "video_url": location}));
+        }
+        if crate::image_remote_url(image).is_some() {
+            let mut item = json!({"type": "input_file", "file_url": location});
+            if let Some(detail) = &detail {
+                item["detail"] = json!(detail);
+            }
+            return Ok(item);
+        }
+        let filename = if !image.note.is_empty() {
+            image.note.as_str()
+        } else if lower_mime == "application/pdf" {
+            "document.pdf"
+        } else {
+            "file"
+        };
+        let mut item = json!({
             "type": "input_file",
-            "filename": "file",
-            "file_data": url,
+            "filename": filename,
+            "file_data": location,
         });
+        if let Some(detail) = &detail {
+            item["detail"] = json!(detail);
+        }
+        return Ok(item);
     }
-    if url.starts_with("http://") || url.starts_with("https://") {
-        return json!({
-            "type": "input_image",
-            "image_url": url,
-            "detail": "auto",
-        });
-    }
-    json!({
+    Ok(json!({
         "type": "input_image",
-        "image_url": url,
-        "detail": "auto",
-    })
+        "image_url": location,
+        "detail": detail.unwrap_or_else(|| "auto".to_string()),
+    }))
 }
 
 fn stream_error(message: impl Into<String>) -> ProviderError {
@@ -2003,11 +2096,13 @@ mod tests {
                 crate::ImagePart {
                     url: "data:image/png;base64,AAAA".to_string(),
                     note: "screen".to_string(),
+                    mime_type: None,
                     native: None,
                 },
                 crate::ImagePart {
                     url: "https://example.test/x.png".to_string(),
                     note: String::new(),
+                    mime_type: Some("image/png".to_string()),
                     native: None,
                 },
             ],
@@ -3153,6 +3248,7 @@ mod tests {
                 images: vec![crate::ImagePart {
                     url: "data:image/png;base64,AQID".to_string(),
                     note: String::new(),
+                    mime_type: None,
                     native: None,
                 }],
                 reasoning: Vec::new(),
@@ -3178,6 +3274,169 @@ mod tests {
                 },
                 {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Make it orange"}]},
             ])
+        );
+    }
+
+    #[test]
+    fn lowers_media_kinds_files_audio_detail_and_xai_video() {
+        let config = test_config("openai", "gpt-5");
+        let scoped =
+            |payload: Value| crate::NativeContent::new(payload, "openai", "gpt-5", "openai");
+        let messages = vec![ChatMessage::user_with_images(
+            "files",
+            vec![
+                crate::ImagePart {
+                    url: "data:application/pdf;base64,JVBERi0xLjQ=".to_string(),
+                    note: "report.pdf".to_string(),
+                    mime_type: None,
+                    native: None,
+                },
+                crate::ImagePart {
+                    url: "data:audio/mpeg;base64,SUQz".to_string(),
+                    note: String::new(),
+                    mime_type: None,
+                    native: None,
+                },
+                crate::ImagePart {
+                    url: "data:audio/pcm;base64,AAAA".to_string(),
+                    note: String::new(),
+                    mime_type: Some("audio/pcm".to_string()),
+                    native: None,
+                },
+                crate::ImagePart {
+                    url: "https://example.test/report.pdf".to_string(),
+                    note: String::new(),
+                    mime_type: Some("application/pdf".to_string()),
+                    native: Some(scoped(json!({"detail": "high"}))),
+                },
+                crate::ImagePart {
+                    url: "https://example.test/clip.mp4".to_string(),
+                    note: String::new(),
+                    mime_type: Some("video/mp4".to_string()),
+                    native: None,
+                },
+                crate::ImagePart {
+                    url: "data:image/png;base64,AAAA".to_string(),
+                    note: String::new(),
+                    mime_type: Some("image/webp".to_string()),
+                    native: Some(scoped(json!({"detail": "low"}))),
+                },
+            ],
+        )];
+        let customs = HashMap::new();
+        let build = |config: &ProviderConfig, messages: &[ChatMessage]| {
+            build_body(&RequestBody {
+                config,
+                messages,
+                tools: &[],
+                customs: &customs,
+                temperature: 0.0,
+                effort: None,
+                verbosity: None,
+                max_output_tokens: None,
+                cache: CacheSetting::None,
+                affinity: None,
+                native: None,
+            })
+        };
+        let body = build(&config, &messages).unwrap();
+        assert_eq!(
+            body["input"],
+            json!([{
+                "type": "message",
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "files\n- report.pdf"},
+                    {
+                        "type": "input_file",
+                        "filename": "report.pdf",
+                        "file_data": "data:application/pdf;base64,JVBERi0xLjQ=",
+                    },
+                    {
+                        "type": "input_audio",
+                        "audio_url": "data:audio/mpeg;base64,SUQz",
+                    },
+                    {
+                        "type": "input_audio",
+                        "audio_url": "data:audio/pcm;base64,AAAA",
+                        "format": {"type": "audio/pcm"},
+                    },
+                    {
+                        "type": "input_file",
+                        "file_url": "https://example.test/report.pdf",
+                        "detail": "high",
+                    },
+                    {"type": "input_video", "video_url": "https://example.test/clip.mp4"},
+                    {
+                        "type": "input_image",
+                        "image_url": "data:image/webp;base64,AAAA",
+                        "detail": "low",
+                    },
+                ],
+            }])
+        );
+
+        let invalid_detail = vec![ChatMessage::user_with_images(
+            "",
+            vec![crate::ImagePart {
+                url: "data:image/png;base64,AAAA".to_string(),
+                note: String::new(),
+                mime_type: Some("image/png".to_string()),
+                native: Some(scoped(json!({"detail": 5}))),
+            }],
+        )];
+        let error = build(&config, &invalid_detail).unwrap_err();
+        assert!(error.to_string().contains("media detail"), "{error}");
+
+        let xai = test_config("xai", "grok-4.5");
+        let xai_messages = vec![ChatMessage::user_with_images(
+            "",
+            vec![
+                crate::ImagePart {
+                    url: "https://example.test/clip.mp4".to_string(),
+                    note: String::new(),
+                    mime_type: Some("video/mp4".to_string()),
+                    native: None,
+                },
+                crate::ImagePart {
+                    url: "data:video/quicktime;base64,AAAA".to_string(),
+                    note: "clip.mov".to_string(),
+                    mime_type: Some("video/quicktime".to_string()),
+                    native: None,
+                },
+                crate::ImagePart {
+                    url: "https://example.test/image.png".to_string(),
+                    note: String::new(),
+                    mime_type: Some("image/png".to_string()),
+                    native: None,
+                },
+            ],
+        )];
+        let body = build(&xai, &xai_messages).unwrap();
+        assert_eq!(
+            body["input"],
+            json!([{
+                "type": "message",
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "- clip.mov"},
+                    {
+                        "type": "input_file",
+                        "filename": "file",
+                        "file_url": "https://example.test/clip.mp4",
+                    },
+                    {
+                        "type": "input_file",
+                        "filename": "clip.mov",
+                        "file_data": "data:video/quicktime;base64,AAAA",
+                    },
+                    {
+                        "type": "input_image",
+                        "image_url": "https://example.test/image.png",
+                        "detail": "auto",
+                    },
+                ],
+            }])
         );
     }
 }

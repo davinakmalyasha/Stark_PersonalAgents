@@ -18,9 +18,8 @@
 //!   declared targets) are omitted; the automatic cache policy still emits
 //!   `cachePoint` markers for matching Claude model ids. Request generation
 //!   fields (`topP`, `topK`, `stop`) and `toolChoice` lower from model native
-//!   settings. `ImagePart` carries no separate MIME/filename pair, so S3
-//!   audio/video references and per-tool-result error status are not
-//!   represented.
+//!   settings. S3 audio/video references lower from declared media MIME and
+//!   `s3://` URLs; per-tool-result error status is not represented.
 //! - `ProviderEvent` has no `tool-input-error` event; malformed/partial tool
 //!   input still finalizes with its raw JSON text and the core tool parser
 //!   reports the error when the call runs.
@@ -38,8 +37,8 @@ use sha2::{Digest, Sha256};
 
 use crate::cache::{Breakpoints, CacheSetting, MessageMark};
 use crate::{
-    ChatMessage, ProviderConfig, ProviderError, ProviderEvent, ProviderProtocol, ProviderSession,
-    Usage, js_json, wrap_system_update,
+    ChatMessage, ImagePart, ProviderConfig, ProviderError, ProviderEvent, ProviderProtocol,
+    ProviderSession, Usage, js_json, wrap_system_update,
 };
 
 const THINKING_BINDING_BETA: &str = "thinking-binding-controls-2026-08-01";
@@ -1027,38 +1026,28 @@ impl ToolIdNormalizer {
     }
 }
 
-fn data_url_mime(url: &str) -> Option<String> {
-    let rest = url.trim().strip_prefix("data:")?;
-    let (header, _) = rest.split_once(',')?;
-    let mime = header.split(';').next()?.trim();
-    (!mime.is_empty()).then(|| mime.to_ascii_lowercase())
+fn decode_inline_media(image: &ImagePart) -> Result<String, ProviderError> {
+    let Some((_, data)) = crate::image_inline_parts(image) else {
+        return Err(invalid_request(
+            "Bedrock Converse requires inline media (bytes or base64); url sources must be materialized first",
+        ));
+    };
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(&data)
+        .map_err(|_| invalid_request("Bedrock Converse media data must be valid base64"))?;
+    Ok(base64::engine::general_purpose::STANDARD.encode(decoded))
 }
 
-fn decode_inline_media(url: &str) -> Result<(String, String), ProviderError> {
-    let raw = url.trim();
-    let Some(rest) = raw.strip_prefix("data:") else {
-        return Err(invalid_request(
-            "Bedrock Converse requires inline media (bytes or base64); url sources must be materialized first",
-        ));
-    };
-    let Some((header, data)) = rest.split_once(',') else {
-        return Err(invalid_request(
-            "Bedrock Converse requires inline media (bytes or base64); url sources must be materialized first",
-        ));
-    };
-    let mut parts = header.split(';');
-    let mime = parts.next().unwrap_or_default().trim();
-    let base64 = parts.any(|part| part.eq_ignore_ascii_case("base64"));
-    if mime.is_empty() || !base64 {
+fn media_source(image: &ImagePart) -> Result<Value, ProviderError> {
+    if let Some(uri) = crate::image_remote_url(image) {
+        if uri.starts_with("s3://") {
+            return Ok(json!({"s3Location": {"uri": uri}}));
+        }
         return Err(invalid_request(
             "Bedrock Converse requires inline media (bytes or base64); url sources must be materialized first",
         ));
     }
-    let decoded = base64::engine::general_purpose::STANDARD
-        .decode(data)
-        .map_err(|_| invalid_request("Bedrock Converse media data must be valid base64"))?;
-    let encoded = base64::engine::general_purpose::STANDARD.encode(decoded);
-    Ok((mime.to_ascii_lowercase(), encoded))
+    Ok(json!({"bytes": decode_inline_media(image)?}))
 }
 
 fn image_format(mime: &str) -> Option<&'static str> {
@@ -1165,18 +1154,17 @@ enum MediaKind {
 }
 
 fn lower_media(
-    url: &str,
+    image: &ImagePart,
     filename: Option<&str>,
     document_names: &mut HashSet<String>,
 ) -> Result<(Vec<Value>, MediaKind), ProviderError> {
-    let raw = url.trim();
-    if raw.starts_with("s3://") {
-        return Err(invalid_request(
-            "Bedrock Converse requires inline media (bytes or base64); url sources must be materialized first",
-        ));
-    }
-    let (mime, bytes) = decode_inline_media(raw)?;
-    if let Some(format) = image_format(&mime) {
+    let mime_original = crate::image_effective_mime(image)
+        .filter(|mime| !mime.trim().is_empty())
+        .unwrap_or_else(|| "application/octet-stream".to_string());
+    let mime = mime_original.to_ascii_lowercase();
+    if image_format(&mime).is_some() {
+        let bytes = decode_inline_media(image)?;
+        let format = image_format(&mime).unwrap();
         return Ok((
             vec![json!({"image": {"format": format, "source": {"bytes": bytes}}})],
             MediaKind::Image,
@@ -1184,23 +1172,26 @@ fn lower_media(
     }
     if mime.starts_with("image/") {
         return Err(invalid_request(format!(
-            "Bedrock Converse does not support image media type {mime}"
+            "Bedrock Converse does not support image media type {mime_original}"
         )));
     }
     let audio_mime = mime.split(';').next().unwrap_or_default().trim();
     if let Some(format) = audio_format(audio_mime) {
+        let source = media_source(image)?;
         return Ok((
-            vec![json!({"audio": {"format": format, "source": {"bytes": bytes}}})],
+            vec![json!({"audio": {"format": format, "source": source}})],
             MediaKind::Audio,
         ));
     }
     if let Some(format) = video_format(&mime) {
+        let source = media_source(image)?;
         return Ok((
-            vec![json!({"video": {"format": format, "source": {"bytes": bytes}}})],
+            vec![json!({"video": {"format": format, "source": source}})],
             MediaKind::Video,
         ));
     }
     if let Some(format) = document_format(&mime) {
+        let bytes = decode_inline_media(image)?;
         let name = document_name(filename, document_names);
         let mut blocks = Vec::new();
         if let Some(original) = filename
@@ -1222,8 +1213,7 @@ fn lower_media(
         return Ok((blocks, MediaKind::Document));
     }
     Err(invalid_request(format!(
-        "Bedrock Converse does not support media type {}",
-        mime
+        "Bedrock Converse does not support media type {mime_original}"
     )))
 }
 
@@ -1477,7 +1467,8 @@ pub(crate) fn build_body(input: &RequestBody<'_>) -> Result<Value, ProviderError
                 let mut text = message.content.clone().unwrap_or_default();
                 for image in &message.images {
                     if !image.note.is_empty()
-                        && data_url_mime(&image.url).is_some_and(|mime| mime.starts_with("image/"))
+                        && crate::image_effective_mime(image)
+                            .is_some_and(|mime| mime.to_ascii_lowercase().starts_with("image/"))
                     {
                         if !text.is_empty() {
                             text.push('\n');
@@ -1492,13 +1483,11 @@ pub(crate) fn build_body(input: &RequestBody<'_>) -> Result<Value, ProviderError
                     content.push(block);
                 }
                 for image in &message.images {
-                    let mime = data_url_mime(&image.url);
                     let filename = (!image.note.is_empty()
-                        && mime
-                            .as_deref()
-                            .is_some_and(|mime| !mime.starts_with("image/")))
+                        && crate::image_effective_mime(image)
+                            .is_some_and(|mime| !mime.to_ascii_lowercase().starts_with("image/")))
                     .then_some(image.note.as_str());
-                    let (blocks, _) = lower_media(&image.url, filename, &mut document_names)?;
+                    let (blocks, _) = lower_media(image, filename, &mut document_names)?;
                     content.extend(blocks);
                 }
                 match message_mark {
@@ -1619,7 +1608,7 @@ pub(crate) fn build_body(input: &RequestBody<'_>) -> Result<Value, ProviderError
                     result_content.push(json!({"text": text}));
                 }
                 for image in &message.images {
-                    let (blocks, kind) = lower_media(&image.url, None, &mut document_names)?;
+                    let (blocks, kind) = lower_media(image, None, &mut document_names)?;
                     for block in blocks {
                         let is_media = block.get("image").is_some()
                             || block.get("audio").is_some()
@@ -3188,11 +3177,13 @@ mod tests {
                 ImagePart {
                     url: b64_url("image/png", "AAAA"),
                     note: "screen".to_string(),
+                    mime_type: None,
                     native: None,
                 },
                 ImagePart {
                     url: b64_url("image/jpg", "CCCC"),
                     note: String::new(),
+                    mime_type: None,
                     native: None,
                 },
             ],
@@ -3213,16 +3204,19 @@ mod tests {
                 ImagePart {
                     url: data_url("application/pdf", b"PDFDATA"),
                     note: "report_v1.2?.pdf".to_string(),
+                    mime_type: None,
                     native: None,
                 },
                 ImagePart {
                     url: data_url("application/pdf", b"PDFDATA"),
                     note: "report v1 2.pdf".to_string(),
+                    mime_type: None,
                     native: None,
                 },
                 ImagePart {
                     url: data_url("text/plain", b"Hello"),
                     note: String::new(),
+                    mime_type: None,
                     native: None,
                 },
             ],
@@ -3262,6 +3256,7 @@ mod tests {
             vec![ImagePart {
                 url: "https://example.test/image.png".to_string(),
                 note: String::new(),
+                mime_type: Some("image/png".to_string()),
                 native: None,
             }],
         )];
@@ -3276,6 +3271,7 @@ mod tests {
             vec![ImagePart {
                 url: "data:image/png;base64,not base64!".to_string(),
                 note: String::new(),
+                mime_type: None,
                 native: None,
             }],
         )];
@@ -3292,6 +3288,7 @@ mod tests {
             vec![ImagePart {
                 url: data_url("image/svg+xml", b"x"),
                 note: String::new(),
+                mime_type: None,
                 native: None,
             }],
         )];
@@ -3308,6 +3305,7 @@ mod tests {
             vec![ImagePart {
                 url: data_url("application/x-tar", b"x"),
                 note: String::new(),
+                mime_type: None,
                 native: None,
             }],
         )];
@@ -3328,6 +3326,7 @@ mod tests {
             vec![ImagePart {
                 url: data_url("audio/x-wav", &[1, 2, 3]),
                 note: String::new(),
+                mime_type: None,
                 native: None,
             }],
         )];
@@ -3355,6 +3354,7 @@ mod tests {
                 images: vec![ImagePart {
                     url: b64_url("image/png", "AAAA"),
                     note: String::new(),
+                    mime_type: None,
                     native: None,
                 }],
                 reasoning: Vec::new(),
@@ -3392,6 +3392,7 @@ mod tests {
                 images: vec![ImagePart {
                     url: b64_url("image/png", "AAAA"),
                     note: String::new(),
+                    mime_type: None,
                     native: None,
                 }],
                 reasoning: Vec::new(),
@@ -3407,6 +3408,7 @@ mod tests {
                 images: vec![ImagePart {
                     url: b64_url("image/jpeg", "BBBB"),
                     note: String::new(),
+                    mime_type: None,
                     native: None,
                 }],
                 reasoning: Vec::new(),
@@ -4797,6 +4799,7 @@ mod tests {
                 vec![ImagePart {
                     url: b64_url("image/png", "AAECAw=="),
                     note: String::new(),
+                    mime_type: None,
                     native: None,
                 }],
             )],
@@ -4963,5 +4966,67 @@ mod tests {
                 "malformed options must fail: {malformed}"
             );
         }
+    }
+
+    #[test]
+    fn lowers_s3_audio_video_and_declared_mime_overrides() {
+        let config = test_config("us.anthropic.claude-sonnet-4-5-20250929-v1:0");
+        let messages = vec![ChatMessage::user_with_images(
+            "",
+            vec![
+                ImagePart {
+                    url: "s3://example-bucket/interview.wav".to_string(),
+                    note: String::new(),
+                    mime_type: Some("audio/x-wav".to_string()),
+                    native: None,
+                },
+                ImagePart {
+                    url: "s3://example-bucket/clip.mov".to_string(),
+                    note: String::new(),
+                    mime_type: Some("video/quicktime".to_string()),
+                    native: None,
+                },
+                ImagePart {
+                    url: "data:image/png;base64,AAAA".to_string(),
+                    note: String::new(),
+                    mime_type: Some("audio/mpeg".to_string()),
+                    native: None,
+                },
+                ImagePart {
+                    url: "data:image/png;base64,BBBB".to_string(),
+                    note: String::new(),
+                    mime_type: Some("video/mp4".to_string()),
+                    native: None,
+                },
+            ],
+        )];
+        let body = build(&config, &messages, &[], None, None, None).unwrap();
+        assert_eq!(
+            body["messages"],
+            json!([{
+                "role": "user",
+                "content": [
+                    {"audio": {"format": "wav", "source": {"s3Location": {"uri": "s3://example-bucket/interview.wav"}}}},
+                    {"video": {"format": "mov", "source": {"s3Location": {"uri": "s3://example-bucket/clip.mov"}}}},
+                    {"audio": {"format": "mp3", "source": {"bytes": "AAAA"}}},
+                    {"video": {"format": "mp4", "source": {"bytes": "BBBB"}}},
+                ],
+            }])
+        );
+
+        let s3_image = vec![ChatMessage::user_with_images(
+            "",
+            vec![ImagePart {
+                url: "s3://example-bucket/image.png".to_string(),
+                note: String::new(),
+                mime_type: Some("image/png".to_string()),
+                native: None,
+            }],
+        )];
+        let error = build(&config, &s3_image, &[], None, None, None).unwrap_err();
+        assert!(
+            error.to_string().contains("requires inline media"),
+            "{error}"
+        );
     }
 }

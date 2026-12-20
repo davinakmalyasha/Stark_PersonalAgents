@@ -306,6 +306,10 @@ fn content_image_parts(content: &Value) -> Vec<ImagePart> {
                     .or_else(|| block.get("mime").and_then(Value::as_str))
                     .unwrap_or_default()
                     .to_string(),
+                mime_type: block
+                    .get("mime")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
                 native: None,
             })
         })
@@ -972,6 +976,10 @@ fn entry_images(value: &Value) -> Vec<ImagePart> {
                             .and_then(Value::as_str)
                             .unwrap_or("")
                             .to_string(),
+                        mime_type: item
+                            .get("mime_type")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
                         native: None,
                     })
                 })

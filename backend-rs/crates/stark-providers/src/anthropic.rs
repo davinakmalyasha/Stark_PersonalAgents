@@ -995,7 +995,7 @@ pub(crate) fn build_body(input: &RequestBody<'_>) -> Result<Value, ProviderError
                     blocks.push(block);
                 }
                 for image in &message.images {
-                    blocks.push(lower_image_part(image)?);
+                    blocks.push(lower_image_part(image, input.config)?);
                 }
                 if message_mark == MessageMark::Media
                     && !message.images.is_empty()
@@ -1355,82 +1355,186 @@ fn release_held(
     }
 }
 
-fn lower_image_part(image: &ImagePart) -> Result<Value, ProviderError> {
-    let raw = image.url.trim();
-    if let Some(rest) = raw.strip_prefix("data:") {
-        let (header, data) = rest.split_once(',').ok_or_else(|| {
-            invalid_request(
-                "Anthropic Messages requires inline media (bytes or base64); url sources must be materialized first",
-            )
-        })?;
-        let mut parts = header.split(';');
-        let mime = parts.next().unwrap_or_default();
-        let base64 = parts.any(|part| part.eq_ignore_ascii_case("base64"));
-        if !base64 || mime.is_empty() {
-            return Err(invalid_request(
-                "Anthropic Messages requires inline media (bytes or base64); url sources must be materialized first",
-            ));
+#[derive(Default)]
+struct AnthropicMediaOptions {
+    file_id: Option<String>,
+    title: Option<String>,
+    context: Option<String>,
+    citations: Option<Value>,
+    transformations: Option<Value>,
+}
+
+fn decode_anthropic_media_options(
+    image: &ImagePart,
+    config: &ProviderConfig,
+) -> Result<AnthropicMediaOptions, ProviderError> {
+    let key = crate::metadata_key(ProviderProtocol::AnthropicMessages, config);
+    let Some(native) = image
+        .native
+        .as_ref()
+        .filter(|native| native.can_replay(config, &key))
+        .and_then(|native| native.native.as_ref())
+        .and_then(Value::as_object)
+    else {
+        return Ok(AnthropicMediaOptions::default());
+    };
+    let invalid = || invalid_request("Anthropic Messages media options are invalid");
+    let optional_string = |field: &str| -> Result<Option<String>, ProviderError> {
+        match native.get(field) {
+            None => Ok(None),
+            Some(Value::String(value)) => Ok(Some(value.clone())),
+            Some(_) => Err(invalid()),
         }
-        let mime_lower = mime.to_ascii_lowercase();
-        if mime_lower == "text/plain" {
-            let decoded = base64::engine::general_purpose::STANDARD
-                .decode(data)
-                .map_err(|_| {
-                    invalid_request("Anthropic Messages inline media is not valid base64")
-                })?;
-            let text = String::from_utf8_lossy(&decoded).to_string();
-            return Ok(json!({
-                "type": "document",
-                "source": {
-                    "type": "text",
-                    "media_type": "text/plain",
-                    "data": text,
-                },
-            }));
-        }
-        if mime_lower == "application/pdf" {
-            return Ok(json!({
-                "type": "document",
-                "source": {
-                    "type": "base64",
-                    "media_type": "application/pdf",
-                    "data": data,
-                },
-            }));
-        }
-        if mime_lower.starts_with("image/") {
-            return Ok(json!({
-                "type": "image",
-                "source": {
-                    "type": "base64",
-                    "media_type": mime,
-                    "data": data,
-                },
-            }));
-        }
-        if mime_lower.starts_with("video/") {
-            return Ok(json!({
-                "type": "video",
-                "source": {
-                    "type": "base64",
-                    "media_type": mime,
-                    "data": data,
-                },
-            }));
-        }
-        return Err(invalid_request(format!(
-            "Anthropic Messages does not support media type {mime}"
-        )));
+    };
+    let options = AnthropicMediaOptions {
+        file_id: optional_string("file_id")?,
+        title: optional_string("title")?,
+        context: optional_string("context")?,
+        citations: match native.get("citations") {
+            None => None,
+            Some(Value::Object(citations)) => {
+                let enabled = citations
+                    .get("enabled")
+                    .and_then(Value::as_bool)
+                    .ok_or_else(invalid)?;
+                Some(json!({"enabled": enabled}))
+            }
+            Some(_) => return Err(invalid()),
+        },
+        transformations: match native.get("transformations") {
+            None => None,
+            Some(Value::Object(transformations)) => {
+                let oversized = match transformations.get("oversized_image") {
+                    None => None,
+                    Some(Value::String(value))
+                        if matches!(value.as_str(), "downsize" | "error") =>
+                    {
+                        Some(value.clone())
+                    }
+                    Some(_) => return Err(invalid()),
+                };
+                let mut value = Map::new();
+                if let Some(oversized) = oversized {
+                    value.insert("oversized_image".to_string(), json!(oversized));
+                }
+                Some(Value::Object(value))
+            }
+            Some(_) => return Err(invalid()),
+        },
+    };
+    Ok(options)
+}
+
+fn is_http_url(value: &str) -> bool {
+    let lower = value.trim().to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
+fn lower_image_part(image: &ImagePart, config: &ProviderConfig) -> Result<Value, ProviderError> {
+    let inline_required = || {
+        invalid_request(
+            "Anthropic Messages requires inline media (bytes or base64); url sources must be materialized first",
+        )
+    };
+    let mime_original = crate::image_effective_mime(image)
+        .filter(|mime| !mime.trim().is_empty())
+        .unwrap_or_else(|| "application/octet-stream".to_string());
+    let mime = mime_original.to_ascii_lowercase();
+
+    if mime.starts_with("video/") {
+        let source = if let Some((_, data)) = crate::image_inline_parts(image) {
+            json!({"type": "base64", "media_type": mime, "data": data})
+        } else if let Some(url) = crate::image_remote_url(image) {
+            if url.contains("://") {
+                json!({"type": "url", "url": url})
+            } else {
+                json!({"type": "file", "file_id": url})
+            }
+        } else {
+            return Err(inline_required());
+        };
+        return Ok(json!({"type": "video", "source": source}));
     }
-    if raw.starts_with("http://") || raw.starts_with("https://") {
-        return Ok(json!({
-            "type": "image",
-            "source": {"type": "url", "url": raw},
-        }));
+
+    let options = decode_anthropic_media_options(image, config)?;
+    let image_block = |source: Value| {
+        let mut block = json!({"type": "image", "source": source});
+        if let Some(transformations) = &options.transformations {
+            block["transformations"] = transformations.clone();
+        }
+        block
+    };
+    let document_block = |source: Value| {
+        let mut block = json!({"type": "document", "source": source});
+        if let Some(title) = options
+            .title
+            .as_deref()
+            .or_else(|| (!image.note.is_empty()).then_some(image.note.as_str()))
+        {
+            block["title"] = json!(title);
+        }
+        if let Some(context) = &options.context {
+            block["context"] = json!(context);
+        }
+        if let Some(citations) = &options.citations {
+            block["citations"] = citations.clone();
+        }
+        block
+    };
+
+    if let Some(file_id) = &options.file_id {
+        let source = json!({"type": "file", "file_id": file_id});
+        return Ok(if mime.starts_with("image/") {
+            image_block(source)
+        } else {
+            document_block(source)
+        });
     }
-    Err(invalid_request(
-        "Anthropic Messages requires inline media (bytes or base64); url sources must be materialized first",
-    ))
+
+    if let Some(url) = crate::image_remote_url(image) {
+        let trimmed = url.trim();
+        if is_http_url(trimmed) {
+            if mime == "application/pdf" {
+                return Ok(document_block(json!({"type": "url", "url": trimmed})));
+            }
+            if mime.starts_with("image/") {
+                return Ok(image_block(json!({"type": "url", "url": trimmed})));
+            }
+        }
+        return Err(inline_required());
+    }
+
+    let Some((_, data)) = crate::image_inline_parts(image) else {
+        return Err(inline_required());
+    };
+    if mime == "text/plain" {
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(&data)
+            .map_err(|_| invalid_request("Anthropic Messages inline media is not valid base64"))?;
+        let text = String::from_utf8_lossy(&decoded).to_string();
+        return Ok(document_block(json!({
+            "type": "text",
+            "media_type": "text/plain",
+            "data": text,
+        })));
+    }
+    if mime == "application/pdf" {
+        return Ok(document_block(json!({
+            "type": "base64",
+            "media_type": "application/pdf",
+            "data": data,
+        })));
+    }
+    if mime.starts_with("image/") {
+        return Ok(image_block(json!({
+            "type": "base64",
+            "media_type": mime_original,
+            "data": data,
+        })));
+    }
+    Err(invalid_request(format!(
+        "Anthropic Messages does not support media type {mime_original}"
+    )))
 }
 
 // =============================================================================
@@ -2361,11 +2465,13 @@ mod tests {
                 ImagePart {
                     url: "data:image/png;base64,AAAA".to_string(),
                     note: "screen".to_string(),
+                    mime_type: None,
                     native: None,
                 },
                 ImagePart {
                     url: "https://example.test/x.png".to_string(),
                     note: String::new(),
+                    mime_type: Some("image/png".to_string()),
                     native: None,
                 },
             ],
@@ -3431,6 +3537,7 @@ mod tests {
             vec![ImagePart {
                 url: "data:image/png;base64,AAECAw==".to_string(),
                 note: String::new(),
+                mime_type: None,
                 native: None,
             }],
         )];
@@ -4028,5 +4135,124 @@ mod tests {
                 "malformed options must fail: {malformed}"
             );
         }
+    }
+
+    #[test]
+    fn lowers_media_mime_options_remote_sources_and_video() {
+        let config = test_config("anthropic", "claude-sonnet-4-5");
+        let scoped = |payload: Value| {
+            crate::NativeContent::new(payload, "anthropic", "claude-sonnet-4-5", "anthropic")
+        };
+        let messages = vec![ChatMessage::user_with_images(
+            "files",
+            vec![
+                ImagePart {
+                    url: "https://example.test/report.pdf".to_string(),
+                    note: String::new(),
+                    mime_type: Some("application/pdf".to_string()),
+                    native: Some(scoped(json!({
+                        "title": "Custom",
+                        "context": "ctx",
+                        "citations": {"enabled": true},
+                    }))),
+                },
+                ImagePart {
+                    url: "https://example.test/clip.mp4".to_string(),
+                    note: String::new(),
+                    mime_type: Some("video/mp4".to_string()),
+                    native: None,
+                },
+                ImagePart {
+                    url: "data:image/png;base64,AAAA".to_string(),
+                    note: String::new(),
+                    mime_type: Some("image/jpeg".to_string()),
+                    native: Some(scoped(json!({
+                        "transformations": {"oversized_image": "error"},
+                    }))),
+                },
+                ImagePart {
+                    url: "file-anything".to_string(),
+                    note: String::new(),
+                    mime_type: Some("image/png".to_string()),
+                    native: Some(scoped(json!({"file_id": "file_abc"}))),
+                },
+                ImagePart {
+                    url: "data:application/pdf;base64,JVBERi0xLjQ=".to_string(),
+                    note: "report.pdf".to_string(),
+                    mime_type: None,
+                    native: None,
+                },
+            ],
+        )];
+        let build = |messages: &[ChatMessage]| {
+            build_body(&RequestBody {
+                config: &config,
+                messages,
+                tools: &[],
+                temperature: 0.0,
+                effort: None,
+                max_tokens: DEFAULT_MAX_TOKENS,
+                native: None,
+                cache: CacheSetting::None,
+            })
+        };
+        let body = build(&messages).unwrap();
+        assert_eq!(
+            body["messages"],
+            json!([{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "files\n- report.pdf"},
+                    {
+                        "type": "document",
+                        "source": {"type": "url", "url": "https://example.test/report.pdf"},
+                        "title": "Custom",
+                        "context": "ctx",
+                        "citations": {"enabled": true},
+                    },
+                    {"type": "video", "source": {"type": "url", "url": "https://example.test/clip.mp4"}},
+                    {
+                        "type": "image",
+                        "source": {"type": "base64", "media_type": "image/jpeg", "data": "AAAA"},
+                        "transformations": {"oversized_image": "error"},
+                    },
+                    {"type": "image", "source": {"type": "file", "file_id": "file_abc"}},
+                    {
+                        "type": "document",
+                        "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0xLjQ="},
+                        "title": "report.pdf",
+                    },
+                ],
+            }])
+        );
+
+        let bad_options = vec![ChatMessage::user_with_images(
+            "",
+            vec![ImagePart {
+                url: "data:image/png;base64,AAAA".to_string(),
+                note: String::new(),
+                mime_type: Some("image/png".to_string()),
+                native: Some(scoped(json!({"citations": {"enabled": "yes"}}))),
+            }],
+        )];
+        let error = build(&bad_options).unwrap_err();
+        assert!(error.to_string().contains("media options"), "{error}");
+
+        let unsupported = vec![ChatMessage::user_with_images(
+            "",
+            vec![ImagePart {
+                url: "data:text/html;base64,PGh0bWw+".to_string(),
+                note: String::new(),
+                mime_type: None,
+                native: None,
+            }],
+        )];
+        let error = build(&unsupported).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("does not support media type text/html"),
+            "{error}"
+        );
     }
 }

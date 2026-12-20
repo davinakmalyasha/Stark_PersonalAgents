@@ -283,7 +283,13 @@ management and persistent-reasoning body shape), and maps
 completed/incomplete stop reasons into the same canonical events. Reasoning
 parts persist their flat provider-native replay state in rollouts and history
 and are replayed only for the producing provider/model/route (upstream
-`canReplay`); OpenAI Chat replays readable reasoning as `reasoning_content`.
+`canReplay`); OpenAI Chat replays readable reasoning as `reasoning_content`
+and applies native Chat options (custom reasoning effort strings, verbosity,
+service tier, parallel tool calls only with active tools, metadata, safety
+identifier, and `store` only on OpenAI/Azure hosts), request cache TTL as
+`prompt_cache_options`/`prompt_cache_retention` when the route has no explicit
+markers, and affinity `prompt_cache_key` on affinity-capable provider routes;
+gateway inline `cache_control` markers remain unrepresented.
 `gemini` (or `google`) speaks Google's `:streamGenerateContent?alt=sse` API with
 `x-goog-api-key`, `systemInstruction`, inline media, function declarations and
 responses (including tool-result media nested in function-response parts on

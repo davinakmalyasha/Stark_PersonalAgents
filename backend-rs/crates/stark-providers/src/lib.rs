@@ -2224,6 +2224,169 @@ fn freeform_stream(
     Box::pin(out)
 }
 
+fn openai_chat_supports_store(config: &ProviderConfig) -> bool {
+    let mode = config.mode.to_ascii_lowercase();
+    let base = config.base_url.to_ascii_lowercase();
+    matches!(mode.as_str(), "openai" | "azure")
+        || base.contains("api.openai.com")
+        || base.contains(".openai.azure.com")
+        || base.contains(".cognitiveservices.azure.com")
+        || base.contains(".services.ai.azure.com")
+}
+
+fn openai_chat_affinity_capability(config: &ProviderConfig) -> bool {
+    matches!(
+        config.mode.to_ascii_lowercase().as_str(),
+        "openai"
+            | "azure"
+            | "cerebras"
+            | "deepinfra"
+            | "digitalocean"
+            | "fireworks"
+            | "meta"
+            | "moonshot"
+            | "moonshotai"
+            | "openrouter"
+    )
+}
+
+fn openai_chat_places_markers(config: &ProviderConfig) -> bool {
+    match config.mode.to_ascii_lowercase().as_str() {
+        "digitalocean" => true,
+        "openrouter" | "vercel-ai-gateway" => {
+            let id = config.model.trim_start_matches('~');
+            id.starts_with("anthropic/")
+                || id.starts_with("qwen/")
+                || id.starts_with("alibaba/qwen")
+        }
+        "alibaba" => config.model.to_ascii_lowercase().starts_with("qwen"),
+        _ => false,
+    }
+}
+
+fn openai_chat_metadata(value: &Value) -> Option<Value> {
+    let object = value.as_object()?;
+    let mut metadata = Map::new();
+    for (key, value) in object {
+        metadata.insert(key.clone(), json!(value.as_str()?));
+    }
+    Some(Value::Object(metadata))
+}
+
+fn apply_openai_chat_options(
+    body: &mut Value,
+    config: &ProviderConfig,
+    has_tools: bool,
+    session: Option<ProviderSession<'_>>,
+) -> Result<(), ProviderError> {
+    let native = session
+        .and_then(|session| session.native)
+        .and_then(Value::as_object);
+    let cache_setting =
+        cache::CacheSetting::from_ttl(session.and_then(|session| session.cache_ttl));
+    let policy = cache::validate(&cache_setting, "OpenAI Chat").map_err(|message| {
+        ProviderError::HttpStatus {
+            status: 400,
+            body: message,
+            retry_after: None,
+        }
+    })?;
+
+    if openai_chat_supports_store(config) {
+        let store = native
+            .and_then(|native| native.get("store"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        body["store"] = json!(store);
+    }
+
+    if openai_chat_affinity_capability(config)
+        && !matches!(cache_setting, cache::CacheSetting::None)
+        && let Some(session) = session
+        && !session.affinity.is_empty()
+    {
+        let key: String = session.affinity.chars().take(64).collect();
+        body["prompt_cache_key"] = json!(key);
+    }
+    // Inline markers carry the lifetime when the policy places them; until
+    // gateway markers are lowered, explicit-marker routes omit request TTL.
+    if !openai_chat_places_markers(config)
+        && let Some(ttl) = policy.ttl.as_deref()
+    {
+        if ttl == "24h" {
+            body["prompt_cache_retention"] = json!(ttl);
+        } else {
+            body["prompt_cache_options"] = json!({"ttl": ttl});
+        }
+    }
+
+    let native_effort = native
+        .and_then(|native| native.get("reasoningEffort"))
+        .and_then(Value::as_str)
+        .filter(|effort| !effort.is_empty())
+        .map(str::to_string);
+    let effort = native_effort.or_else(|| {
+        session
+            .and_then(|session| session.reasoning_effort)
+            .and_then(normalize_reasoning_effort)
+            .map(str::to_string)
+    });
+    if let Some(effort) = effort {
+        if config.mode == "openrouter" {
+            body["reasoning"] = json!({"effort": effort});
+        } else {
+            body["reasoning_effort"] = json!(effort);
+        }
+    }
+
+    let verbosity = native
+        .and_then(|native| native.get("textVerbosity"))
+        .and_then(Value::as_str)
+        .filter(|verbosity| !verbosity.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            session
+                .and_then(|session| session.text_verbosity)
+                .filter(|verbosity| !verbosity.is_empty())
+                .map(str::to_string)
+        });
+    if let Some(verbosity) = verbosity {
+        body["verbosity"] = json!(verbosity);
+    }
+
+    if let Some(service_tier) = native
+        .and_then(|native| native.get("serviceTier"))
+        .and_then(Value::as_str)
+        .filter(|tier| !tier.is_empty())
+    {
+        body["service_tier"] = json!(service_tier);
+    }
+
+    if has_tools
+        && let Some(parallel) = native
+            .and_then(|native| native.get("parallelToolCalls"))
+            .and_then(Value::as_bool)
+    {
+        body["parallel_tool_calls"] = json!(parallel);
+    }
+
+    if let Some(metadata) = native
+        .and_then(|native| native.get("metadata"))
+        .and_then(openai_chat_metadata)
+    {
+        body["metadata"] = metadata;
+    }
+    if let Some(safety_identifier) = native
+        .and_then(|native| native.get("safetyIdentifier"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+    {
+        body["safety_identifier"] = json!(safety_identifier);
+    }
+
+    Ok(())
+}
+
 impl Provider {
     /// Fetch model metadata (context window) from the OpenAI-compatible
     /// `/models` endpoint and cache it for compaction. Best-effort: failures
@@ -2860,25 +3023,17 @@ impl Provider {
                 if let Some(cap) = max_output {
                     body["max_tokens"] = json!(cap);
                 }
-                if let Some(effort) = session
-                    .and_then(|session| session.reasoning_effort)
-                    .and_then(normalize_reasoning_effort)
-                {
-                    if config.mode == "openrouter" {
-                        body["reasoning"] = json!({ "effort": effort });
-                    } else {
-                        body["reasoning_effort"] = json!(effort);
-                    }
-                }
-                if let Some(verbosity) = session.and_then(|session| session.text_verbosity) {
-                    body["verbosity"] = json!(verbosity);
-                }
                 if !outgoing_tools.is_empty() {
                     // OpenCode omits `tool_choice` unless the caller selected one
                     // (its step-limit "none" is the only such case). The provider
                     // default is already `auto`.
                     body["tools"] = Value::Array(outgoing_tools);
                 }
+                let has_tools = body
+                    .get("tools")
+                    .and_then(Value::as_array)
+                    .is_some_and(|tools| !tools.is_empty());
+                apply_openai_chat_options(&mut body, config, has_tools, session)?;
                 body
             }
         };
@@ -5032,5 +5187,243 @@ x"
             primary.fallback().map(|config| config.model.as_str()),
             Some("fallback-model")
         );
+    }
+
+    fn chat_session<'a>(
+        affinity: &'a str,
+        effort: Option<&'a str>,
+        verbosity: Option<&'a str>,
+        native: Option<&'a Value>,
+        cache_ttl: Option<&'a str>,
+    ) -> ProviderSession<'a> {
+        ProviderSession {
+            session_id: "session-id",
+            affinity,
+            reasoning_effort: effort,
+            max_tokens: None,
+            text_verbosity: verbosity,
+            native,
+            cache_ttl,
+        }
+    }
+
+    #[test]
+    fn openai_chat_maps_native_options_and_store_capability() {
+        let config = ProviderConfig {
+            mode: "openai".to_string(),
+            base_url: "https://api.openai.com/v1".to_string(),
+            api_key: "test".to_string(),
+            model: "gpt-5-nano".to_string(),
+        };
+        let native = json!({
+            "store": true,
+            "reasoningEffort": "max",
+            "serviceTier": "flex",
+            "textVerbosity": "low",
+            "parallelToolCalls": false,
+            "metadata": {"source": "test"},
+            "safetyIdentifier": "user-hash",
+            "topLogprobs": 25
+        });
+        let mut body = json!({"model": "gpt-5-nano"});
+        apply_openai_chat_options(
+            &mut body,
+            &config,
+            true,
+            Some(chat_session(
+                "session_123",
+                Some("high"),
+                Some("medium"),
+                Some(&native),
+                None,
+            )),
+        )
+        .unwrap();
+        assert_eq!(body["store"], json!(true));
+        assert_eq!(body["prompt_cache_key"], json!("session_123"));
+        assert_eq!(body["reasoning_effort"], json!("max"));
+        assert_eq!(body["service_tier"], json!("flex"));
+        assert_eq!(body["verbosity"], json!("low"));
+        assert_eq!(body["parallel_tool_calls"], json!(false));
+        assert_eq!(body["metadata"], json!({"source": "test"}));
+        assert_eq!(body["safety_identifier"], json!("user-hash"));
+        assert!(body.get("top_logprobs").is_none());
+        assert!(body.get("text").is_none());
+
+        let compatible = ProviderConfig {
+            mode: "custom".to_string(),
+            base_url: "https://api.compatible.test/v1".to_string(),
+            ..config.clone()
+        };
+        let mut body = json!({});
+        apply_openai_chat_options(
+            &mut body,
+            &compatible,
+            false,
+            Some(chat_session(
+                "session_123",
+                None,
+                None,
+                Some(&json!({"store": true, "reasoningEffort": "max"})),
+                None,
+            )),
+        )
+        .unwrap();
+        assert!(body.get("store").is_none());
+        assert!(body.get("prompt_cache_key").is_none());
+        assert_eq!(body["reasoning_effort"], json!("max"));
+
+        let host = ProviderConfig {
+            mode: "custom".to_string(),
+            base_url: "https://api.openai.com/v1".to_string(),
+            ..config
+        };
+        let mut body = json!({});
+        apply_openai_chat_options(&mut body, &host, false, None).unwrap();
+        assert_eq!(body["store"], json!(false));
+        assert!(body.get("prompt_cache_key").is_none());
+    }
+
+    #[test]
+    fn openai_chat_cache_ttl_key_and_custom_effort_rules() {
+        let config = ProviderConfig {
+            mode: "openai".to_string(),
+            base_url: "https://api.example.test/v1".to_string(),
+            api_key: "test".to_string(),
+            model: "gpt-5-nano".to_string(),
+        };
+        let native = json!({"reasoningEffort": "experimental", "textVerbosity": "verbose"});
+        let mut body = json!({});
+        apply_openai_chat_options(
+            &mut body,
+            &config,
+            false,
+            Some(chat_session(
+                "session_123",
+                Some("high"),
+                Some("low"),
+                Some(&native),
+                Some("1h"),
+            )),
+        )
+        .unwrap();
+        assert_eq!(body["reasoning_effort"], json!("experimental"));
+        assert_eq!(body["verbosity"], json!("verbose"));
+        assert_eq!(body["store"], json!(false));
+        assert_eq!(body["prompt_cache_key"], json!("session_123"));
+        assert_eq!(body["prompt_cache_options"], json!({"ttl": "1h"}));
+        assert!(body.get("prompt_cache_retention").is_none());
+
+        let mut body = json!({});
+        apply_openai_chat_options(
+            &mut body,
+            &config,
+            false,
+            Some(chat_session("session_123", None, None, None, Some("24h"))),
+        )
+        .unwrap();
+        assert_eq!(body["prompt_cache_retention"], json!("24h"));
+        assert!(body.get("prompt_cache_options").is_none());
+
+        let error = apply_openai_chat_options(
+            &mut json!({}),
+            &config,
+            false,
+            Some(chat_session(
+                "session_123",
+                None,
+                None,
+                None,
+                Some("future-ttl"),
+            )),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("cache.ttl"), "{error}");
+
+        let openrouter = ProviderConfig {
+            mode: "openrouter".to_string(),
+            base_url: "https://openrouter.ai/api/v1".to_string(),
+            model: "anthropic/claude-sonnet-4-5".to_string(),
+            ..config.clone()
+        };
+        let mut body = json!({});
+        apply_openai_chat_options(
+            &mut body,
+            &openrouter,
+            false,
+            Some(chat_session(
+                "session_123",
+                Some("high"),
+                None,
+                None,
+                Some("1h"),
+            )),
+        )
+        .unwrap();
+        assert_eq!(body["reasoning"], json!({"effort": "high"}));
+        assert!(body.get("reasoning_effort").is_none());
+        assert_eq!(body["prompt_cache_key"], json!("session_123"));
+        assert!(body.get("prompt_cache_options").is_none());
+        assert!(body.get("store").is_none());
+
+        let long = "é".repeat(70);
+        let mut body = json!({});
+        apply_openai_chat_options(
+            &mut body,
+            &config,
+            false,
+            Some(chat_session(&long, None, None, None, None)),
+        )
+        .unwrap();
+        assert_eq!(
+            body["prompt_cache_key"].as_str().unwrap().chars().count(),
+            64
+        );
+    }
+
+    #[test]
+    fn openai_chat_parallel_tool_calls_requires_tools_and_drops_malformed_options() {
+        let config = ProviderConfig {
+            mode: "openai".to_string(),
+            base_url: "https://api.openai.com/v1".to_string(),
+            api_key: "test".to_string(),
+            model: "gpt-5-nano".to_string(),
+        };
+        let native = json!({
+            "parallelToolCalls": false,
+            "metadata": {"tenant": 7},
+            "safetyIdentifier": "",
+            "serviceTier": "",
+            "textVerbosity": ""
+        });
+        let mut body = json!({});
+        apply_openai_chat_options(
+            &mut body,
+            &config,
+            false,
+            Some(chat_session(
+                "session_123",
+                Some("high"),
+                None,
+                Some(&native),
+                None,
+            )),
+        )
+        .unwrap();
+        assert!(body.get("parallel_tool_calls").is_none());
+        assert!(body.get("metadata").is_none());
+        assert!(body.get("safety_identifier").is_none());
+        assert!(body.get("service_tier").is_none());
+        assert!(body.get("verbosity").is_none());
+
+        let mut body = json!({});
+        apply_openai_chat_options(
+            &mut body,
+            &config,
+            true,
+            Some(chat_session("session_123", None, None, Some(&native), None)),
+        )
+        .unwrap();
+        assert_eq!(body["parallel_tool_calls"], json!(false));
     }
 }

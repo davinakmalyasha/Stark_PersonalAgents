@@ -953,6 +953,78 @@ pub fn pricing_for(model: &str) -> ModelPricing {
     }
 }
 
+/// Normalized request tool choice (upstream `ToolChoice`): a mode or a single
+/// forced tool, with optional parallel-tool suppression carried by providers
+/// that support it (Anthropic).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum ToolChoice {
+    Auto {
+        disable_parallel_tool_use: Option<bool>,
+    },
+    None {
+        disable_parallel_tool_use: Option<bool>,
+    },
+    Required {
+        disable_parallel_tool_use: Option<bool>,
+    },
+    Tool {
+        name: String,
+        disable_parallel_tool_use: Option<bool>,
+    },
+}
+
+pub(crate) fn parse_tool_choice(value: &Value) -> Result<ToolChoice, ProviderError> {
+    let invalid = |message: String| ProviderError::HttpStatus {
+        status: 400,
+        body: message,
+        retry_after: None,
+    };
+    let parse_mode = |mode: &str, disable: Option<bool>| match mode {
+        "auto" => Ok(ToolChoice::Auto {
+            disable_parallel_tool_use: disable,
+        }),
+        "none" => Ok(ToolChoice::None {
+            disable_parallel_tool_use: disable,
+        }),
+        "required" => Ok(ToolChoice::Required {
+            disable_parallel_tool_use: disable,
+        }),
+        other => Err(invalid(format!(
+            "toolChoice must be auto, none, required or a tool choice object, got '{other}'"
+        ))),
+    };
+    match value {
+        Value::String(mode) => parse_mode(mode, None),
+        Value::Object(object) => {
+            let kind = object
+                .get("type")
+                .and_then(Value::as_str)
+                .ok_or_else(|| invalid("toolChoice.type must be a string".to_string()))?;
+            let disable = match object.get("disableParallelToolUse") {
+                None | Some(Value::Null) => None,
+                Some(Value::Bool(value)) => Some(*value),
+                Some(_) => {
+                    return Err(invalid(
+                        "toolChoice.disableParallelToolUse must be a boolean".to_string(),
+                    ));
+                }
+            };
+            if kind == "tool" {
+                let name = object
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| invalid("toolChoice.name must be a string".to_string()))?;
+                return Ok(ToolChoice::Tool {
+                    name: name.to_string(),
+                    disable_parallel_tool_use: disable,
+                });
+            }
+            parse_mode(kind, disable)
+        }
+        _ => Err(invalid("toolChoice must be a string or object".to_string())),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ProviderEvent {
     Text(String),

@@ -7,10 +7,12 @@
 //! lowering (nested function-response parts on Gemini 3 and legacy hoisted
 //! media turns on Gemini 2.5), continuation-token request chaining with
 //! continued-usage aggregation, and native generation options (`cachedContent`,
-//! `safetySettings`, `serviceTier`, `thinkingConfig` with budget fitting, and
-//! unknown `generationConfig` keys). Inline media output, remote video
-//! `fileData` references and multiple visible text blocks (flattened into one
-//! assistant text part) are not yet represented by Stark's contract.
+//! `safetySettings`, `serviceTier`, `thinkingConfig` with budget fitting,
+//! generation options from native settings, and unknown `generationConfig`
+//! keys, plus `toolChoice` function-calling modes). Inline media output,
+//! remote video `fileData` references and multiple visible text blocks
+//! (flattened into one assistant text part) are not yet represented by
+//! Stark's contract.
 
 use std::collections::{HashMap, HashSet};
 
@@ -116,6 +118,14 @@ struct NativeOptions {
     safety_settings: Option<Vec<Value>>,
     service_tier: Option<String>,
     thinking_config: Option<Map<String, Value>>,
+    top_p: Option<Value>,
+    top_k: Option<Value>,
+    frequency_penalty: Option<Value>,
+    presence_penalty: Option<Value>,
+    seed: Option<Value>,
+    stop: Vec<String>,
+    max_tokens: Option<u64>,
+    tool_choice: Option<crate::ToolChoice>,
     extra: Map<String, Value>,
 }
 
@@ -160,11 +170,19 @@ fn parse_native_options(native: Option<&Value>) -> Result<NativeOptions, Provide
     let object = native
         .as_object()
         .ok_or_else(|| invalid_request("Gemini provider options must be an object"))?;
-    const KNOWN: [&str; 4] = [
+    const KNOWN: [&str; 12] = [
         "cachedContent",
         "safetySettings",
         "serviceTier",
         "thinkingConfig",
+        "topP",
+        "topK",
+        "frequencyPenalty",
+        "presencePenalty",
+        "seed",
+        "stop",
+        "maxTokens",
+        "toolChoice",
     ];
     for (key, value) in object {
         if !KNOWN.contains(&key.as_str()) {
@@ -187,7 +205,49 @@ fn parse_native_options(native: Option<&Value>) -> Result<NativeOptions, Provide
     {
         parsed.thinking_config = Some(thinking);
     }
+    for (key, target) in [
+        ("topP", &mut parsed.top_p),
+        ("topK", &mut parsed.top_k),
+        ("frequencyPenalty", &mut parsed.frequency_penalty),
+        ("presencePenalty", &mut parsed.presence_penalty),
+        ("seed", &mut parsed.seed),
+    ] {
+        if let Some(value) = object.get(key).filter(|value| value.is_number()) {
+            *target = Some(value.clone());
+        }
+    }
+    if let Some(stop) = object.get("stop").and_then(Value::as_array) {
+        parsed.stop = stop
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect();
+    }
+    parsed.max_tokens = object.get("maxTokens").and_then(Value::as_u64);
+    if let Some(tool_choice) = object.get("toolChoice") {
+        parsed.tool_choice = Some(crate::parse_tool_choice(tool_choice)?);
+    }
     Ok(parsed)
+}
+
+fn lower_tool_config(choice: &crate::ToolChoice) -> Value {
+    match choice {
+        crate::ToolChoice::Auto { .. } => {
+            json!({"functionCallingConfig": {"mode": "AUTO"}})
+        }
+        crate::ToolChoice::None { .. } => {
+            json!({"functionCallingConfig": {"mode": "NONE"}})
+        }
+        crate::ToolChoice::Required { .. } => {
+            json!({"functionCallingConfig": {"mode": "ANY"}})
+        }
+        crate::ToolChoice::Tool { name, .. } => json!({
+            "functionCallingConfig": {
+                "mode": "ANY",
+                "allowedFunctionNames": [name],
+            }
+        }),
+    }
 }
 
 fn fit_thinking_budget(budget: &mut Value, max_tokens: Option<u64>) {
@@ -501,8 +561,22 @@ pub(crate) fn build_body(input: &RequestBody<'_>) -> Result<Value, ProviderError
 
     // Unknown native keys merge under generationConfig; mapped fields win.
     let mut generation = options.extra;
-    if let Some(max_tokens) = input.max_output_tokens {
+    if let Some(max_tokens) = input.max_output_tokens.or(options.max_tokens) {
         generation.insert("maxOutputTokens".to_string(), json!(max_tokens));
+    }
+    for (key, value) in [
+        ("topP", options.top_p),
+        ("topK", options.top_k),
+        ("frequencyPenalty", options.frequency_penalty),
+        ("presencePenalty", options.presence_penalty),
+        ("seed", options.seed),
+    ] {
+        if let Some(value) = value {
+            generation.insert(key.to_string(), value);
+        }
+    }
+    if !options.stop.is_empty() {
+        generation.insert("stopSequences".to_string(), json!(options.stop));
     }
     let temperature =
         if input.temperature.fract() == 0.0 && input.temperature.abs() <= 9_007_199_254_740_992.0 {
@@ -534,6 +608,9 @@ pub(crate) fn build_body(input: &RequestBody<'_>) -> Result<Value, ProviderError
             "tools".to_string(),
             json!([{"functionDeclarations": definitions}]),
         );
+        if let Some(tool_choice) = &options.tool_choice {
+            body.insert("toolConfig".to_string(), lower_tool_config(tool_choice));
+        }
     }
     if !generation.is_empty() {
         body.insert("generationConfig".to_string(), Value::Object(generation));
@@ -2470,6 +2547,109 @@ mod tests {
                     ],
                 },
             ])
+        );
+    }
+
+    #[test]
+    fn lowers_generation_options_and_tool_choice_from_native() {
+        let config = test_config("google", "gemini-3-pro");
+        let tools = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "lookup",
+                "description": "Lookup data",
+                "parameters": {"type": "object", "properties": {}},
+            },
+        })];
+        let native = json!({
+            "topP": 0.8,
+            "topK": 12,
+            "frequencyPenalty": 0.3,
+            "presencePenalty": 0.4,
+            "seed": 42,
+            "stop": ["done"],
+            "maxTokens": 40,
+            "toolChoice": {"type": "tool", "name": "lookup"},
+        });
+        let body = build_body(&RequestBody {
+            config: &config,
+            messages: &[ChatMessage::user("Say hello.")],
+            tools: &tools,
+            temperature: 0.2,
+            effort: None,
+            max_output_tokens: None,
+            native: Some(&native),
+        })
+        .unwrap();
+        assert_eq!(
+            body["generationConfig"],
+            json!({
+                "maxOutputTokens": 40,
+                "temperature": 0.2,
+                "topP": 0.8,
+                "topK": 12,
+                "frequencyPenalty": 0.3,
+                "presencePenalty": 0.4,
+                "seed": 42,
+                "stopSequences": ["done"],
+            })
+        );
+        assert_eq!(
+            body["toolConfig"],
+            json!({
+                "functionCallingConfig": {
+                    "mode": "ANY",
+                    "allowedFunctionNames": ["lookup"],
+                }
+            })
+        );
+
+        for (choice, expected) in [
+            (json!("auto"), json!({"mode": "AUTO"})),
+            (json!("none"), json!({"mode": "NONE"})),
+            (json!("required"), json!({"mode": "ANY"})),
+            (json!({"type": "auto"}), json!({"mode": "AUTO"})),
+            (json!({"type": "none"}), json!({"mode": "NONE"})),
+            (json!({"type": "required"}), json!({"mode": "ANY"})),
+        ] {
+            let body = build_body(&RequestBody {
+                config: &config,
+                messages: &[ChatMessage::user("hi")],
+                tools: &tools,
+                temperature: 0.0,
+                effort: None,
+                max_output_tokens: None,
+                native: Some(&json!({"toolChoice": choice})),
+            })
+            .unwrap();
+            assert_eq!(
+                body["toolConfig"],
+                json!({"functionCallingConfig": expected}),
+                "{choice}"
+            );
+        }
+        let no_tools = build_body(&RequestBody {
+            config: &config,
+            messages: &[ChatMessage::user("hi")],
+            tools: &[],
+            temperature: 0.0,
+            effort: None,
+            max_output_tokens: None,
+            native: Some(&json!({"toolChoice": "required"})),
+        })
+        .unwrap();
+        assert!(no_tools.get("toolConfig").is_none());
+        assert!(
+            build_body(&RequestBody {
+                config: &config,
+                messages: &[ChatMessage::user("hi")],
+                tools: &tools,
+                temperature: 0.0,
+                effort: None,
+                max_output_tokens: None,
+                native: Some(&json!({"toolChoice": {"type": "sometimes"}})),
+            })
+            .is_err()
         );
     }
 }

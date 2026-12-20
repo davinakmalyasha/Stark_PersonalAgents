@@ -305,7 +305,9 @@ responses (including tool-result media nested in function-response parts on
 Gemini 3 and hoisted legacy media turns on Gemini 2.5), Gemini effort
 `thinkingConfig`, native generation options
 (`cachedContent`, `safetySettings`, `serviceTier`, budget-fitted
-`thinkingConfig`, unknown `generationConfig` pass-through), continuation-token
+`thinkingConfig`, `toolChoice` function-calling modes, standard generation
+options `maxTokens`/`topP`/`topK`/penalties/`seed`/`stop`, unknown
+`generationConfig` pass-through), continuation-token
 request chaining with continued-usage aggregation, and cumulative
 `usageMetadata`; its stream parser maps thought/text/function-call parts
 (including per-part `thoughtSignature` metadata) and finish reasons into the

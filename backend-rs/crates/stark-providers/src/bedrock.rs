@@ -713,31 +713,12 @@ fn parse_request_metadata(value: &Value) -> Result<Value, ProviderError> {
     Ok(Value::Object(object.clone()))
 }
 
-fn parse_tool_choice(value: &Value) -> Result<Option<Value>, ProviderError> {
-    let object = value
-        .as_object()
-        .ok_or_else(|| invalid_request("Bedrock Converse toolChoice must be an object"))?;
-    let kind = object
-        .get("type")
-        .and_then(Value::as_str)
-        .ok_or_else(|| invalid_request("Bedrock Converse toolChoice.type must be a string"))?;
-    match kind {
-        "auto" => Ok(Some(json!({"auto": {}}))),
-        "none" => Ok(None),
-        "required" => Ok(Some(json!({"any": {}}))),
-        "tool" => {
-            let name = object
-                .get("name")
-                .and_then(Value::as_str)
-                .filter(|name| !name.is_empty())
-                .ok_or_else(|| {
-                    invalid_request("Bedrock Converse toolChoice.name must be a string")
-                })?;
-            Ok(Some(json!({"tool": {"name": name}})))
-        }
-        other => Err(invalid_request(format!(
-            "Bedrock Converse toolChoice.type must be auto, none, required or tool, got '{other}'"
-        ))),
+fn lower_tool_choice(choice: &crate::ToolChoice) -> Option<Value> {
+    match choice {
+        crate::ToolChoice::Auto { .. } => Some(json!({"auto": {}})),
+        crate::ToolChoice::None { .. } => None,
+        crate::ToolChoice::Required { .. } => Some(json!({"any": {}})),
+        crate::ToolChoice::Tool { name, .. } => Some(json!({"tool": {"name": name}})),
     }
 }
 
@@ -826,7 +807,7 @@ fn parse_native_options(native: Option<&Value>) -> Result<ParsedOptions, Provide
         parsed.stop = sequences;
     }
     if let Some(tool_choice) = object.get("toolChoice") {
-        parsed.tool_choice = Some(parse_tool_choice(tool_choice)?);
+        parsed.tool_choice = Some(lower_tool_choice(&crate::parse_tool_choice(tool_choice)?));
     }
     Ok(parsed)
 }

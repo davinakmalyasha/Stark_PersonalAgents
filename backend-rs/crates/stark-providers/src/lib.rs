@@ -2070,6 +2070,15 @@ fn normalize_function_arguments(value: &mut Value) {
 }
 
 fn lower_system_updates(value: &mut Value) {
+    lower_system_updates_with_cache(value, &[], None, None);
+}
+
+fn lower_system_updates_with_cache(
+    value: &mut Value,
+    original: &[ChatMessage],
+    plan: Option<&cache::CachePlan>,
+    ttl: Option<&str>,
+) {
     let Some(messages) = value.as_array_mut() else {
         return;
     };
@@ -2082,23 +2091,56 @@ fn lower_system_updates(value: &mut Value) {
                     .and_then(Value::as_str)
                     .unwrap_or_default(),
             );
+            let apply_cache = plan.is_some_and(|plan| {
+                plan.message(index) == cache::MessageMark::Text
+                    && original
+                        .get(index)
+                        .is_some_and(|message| message.role == "system")
+            });
             if let Some(previous) = out.last_mut()
                 && previous.get("role").and_then(Value::as_str) == Some("user")
             {
                 match previous.get_mut("content") {
                     Some(Value::String(content)) => {
-                        content.push('\n');
-                        content.push_str(&wrapped);
+                        if apply_cache {
+                            let previous_text = content.clone();
+                            previous["content"] = json!([
+                                {"type": "text", "text": previous_text},
+                                {
+                                    "type": "text",
+                                    "text": wrapped,
+                                    "cache_control": cache_control_marker(ttl),
+                                },
+                            ]);
+                        } else {
+                            content.push('\n');
+                            content.push_str(&wrapped);
+                        }
                         continue;
                     }
                     Some(Value::Array(parts)) => {
-                        parts.push(json!({"type": "text", "text": wrapped}));
+                        let mut part = json!({"type": "text", "text": wrapped});
+                        if apply_cache {
+                            part["cache_control"] = cache_control_marker(ttl);
+                        }
+                        parts.push(part);
                         continue;
                     }
                     _ => {}
                 }
             }
-            out.push(json!({"role": "user", "content": wrapped}));
+            if apply_cache {
+                out.push(json!({
+                    "role": "user",
+                    "content": [{
+                        "type": "text",
+                        "text": wrapped,
+                        "cache_control": cache_control_marker(ttl),
+                    }],
+                }));
+            } else {
+                out.push(json!({"role": "user", "content": wrapped}));
+            }
             continue;
         }
         out.push(message);
@@ -2250,17 +2292,25 @@ fn openai_chat_affinity_capability(config: &ProviderConfig) -> bool {
     )
 }
 
-fn openai_chat_places_markers(config: &ProviderConfig) -> bool {
+fn openai_chat_cache_targets(config: &ProviderConfig) -> Option<cache::CacheTargets> {
     match config.mode.to_ascii_lowercase().as_str() {
-        "digitalocean" => true,
+        "digitalocean" => Some(cache::CacheTargets::ALL),
         "openrouter" | "vercel-ai-gateway" => {
             let id = config.model.trim_start_matches('~');
-            id.starts_with("anthropic/")
-                || id.starts_with("qwen/")
-                || id.starts_with("alibaba/qwen")
+            if id.starts_with("anthropic/") {
+                Some(cache::CacheTargets::ALL)
+            } else if id.starts_with("qwen/") || id.starts_with("alibaba/qwen") {
+                Some(cache::CacheTargets::SYSTEM_AND_MESSAGES)
+            } else {
+                None
+            }
         }
-        "alibaba" => config.model.to_ascii_lowercase().starts_with("qwen"),
-        _ => false,
+        "alibaba" => config
+            .model
+            .to_ascii_lowercase()
+            .starts_with("qwen")
+            .then_some(cache::CacheTargets::SYSTEM_AND_MESSAGES),
+        _ => None,
     }
 }
 
@@ -2271,6 +2321,99 @@ fn openai_chat_metadata(value: &Value) -> Option<Value> {
         metadata.insert(key.clone(), json!(value.as_str()?));
     }
     Some(Value::Object(metadata))
+}
+
+fn cache_control_marker(ttl: Option<&str>) -> Value {
+    match ttl {
+        Some(ttl) => json!({"type": "ephemeral", "ttl": ttl}),
+        None => json!({"type": "ephemeral"}),
+    }
+}
+
+fn mark_chat_text_content(message: &mut Value, ttl: Option<&str>) {
+    let Some(object) = message.as_object_mut() else {
+        return;
+    };
+    let marker = cache_control_marker(ttl);
+    match object.get_mut("content") {
+        Some(Value::String(text)) => {
+            let text = text.clone();
+            object.insert(
+                "content".to_string(),
+                json!([{"type": "text", "text": text, "cache_control": marker}]),
+            );
+        }
+        Some(Value::Array(parts)) => {
+            if let Some(Value::Object(part)) = parts
+                .iter_mut()
+                .rev()
+                .find(|part| part.get("type").and_then(Value::as_str) == Some("text"))
+            {
+                part.insert("cache_control".to_string(), marker);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn apply_openai_chat_message_markers(
+    messages: &mut Value,
+    original: &[ChatMessage],
+    plan: &cache::CachePlan,
+    ttl: Option<&str>,
+) {
+    let Some(items) = messages.as_array_mut() else {
+        return;
+    };
+    for (index, message) in items.iter_mut().enumerate() {
+        let Some(original_message) = original.get(index) else {
+            continue;
+        };
+        if original_message.role == "system" {
+            if index == 0 && plan.system.first().copied().unwrap_or(false) {
+                mark_chat_text_content(message, ttl);
+            }
+            continue;
+        }
+        match plan.message(index) {
+            cache::MessageMark::Text
+                if matches!(original_message.role.as_str(), "user" | "assistant") =>
+            {
+                mark_chat_text_content(message, ttl);
+            }
+            cache::MessageMark::Tool if original_message.role == "tool" => {
+                mark_chat_text_content(message, ttl);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn apply_openai_chat_cache_markers(
+    messages: &mut Value,
+    tools: &mut [Value],
+    original: &[ChatMessage],
+    config: &ProviderConfig,
+    session: Option<ProviderSession<'_>>,
+) {
+    let Some(targets) = openai_chat_cache_targets(config) else {
+        lower_system_updates(messages);
+        return;
+    };
+    let setting = cache::CacheSetting::from_ttl(session.and_then(|session| session.cache_ttl));
+    let plan = cache::build_plan_with_targets(&setting, original, tools.len(), targets);
+    let ttl = setting.resolve().ttl;
+    apply_openai_chat_message_markers(messages, original, &plan, ttl.as_deref());
+    if plan.tools
+        && let Some(last) = tools.last_mut()
+        && let Some(object) = last.as_object_mut()
+    {
+        object.insert(
+            "cache_control".to_string(),
+            cache_control_marker(ttl.as_deref()),
+        );
+    }
+    lower_system_updates_with_cache(messages, original, Some(&plan), ttl.as_deref());
 }
 
 fn apply_openai_chat_options(
@@ -2308,9 +2451,9 @@ fn apply_openai_chat_options(
         let key: String = session.affinity.chars().take(64).collect();
         body["prompt_cache_key"] = json!(key);
     }
-    // Inline markers carry the lifetime when the policy places them; until
-    // gateway markers are lowered, explicit-marker routes omit request TTL.
-    if !openai_chat_places_markers(config)
+    // Inline markers carry the lifetime when the policy places them; requests
+    // on routes without explicit marker support use the request-level TTL.
+    if openai_chat_cache_targets(config).is_none()
         && let Some(ttl) = policy.ttl.as_deref()
     {
         if ttl == "24h" {
@@ -3000,7 +3143,7 @@ impl Provider {
                 cache: cache::CacheSetting::from_ttl(session.and_then(|session| session.cache_ttl)),
             })?,
             ProviderProtocol::OpenAiChat => {
-                let (outgoing_tools, converted_customs) = freeform_tools(&projected, formats);
+                let (mut outgoing_tools, converted_customs) = freeform_tools(&projected, formats);
                 customs = converted_customs;
                 freeform = !customs.is_empty();
                 let mut outgoing_messages = if freeform {
@@ -3012,7 +3155,13 @@ impl Provider {
                     value
                 };
                 normalize_function_arguments(&mut outgoing_messages);
-                lower_system_updates(&mut outgoing_messages);
+                apply_openai_chat_cache_markers(
+                    &mut outgoing_messages,
+                    &mut outgoing_tools,
+                    messages,
+                    config,
+                    session,
+                );
                 let mut body = json!({
                     "model": config.model,
                     "messages": outgoing_messages,
@@ -5189,6 +5338,17 @@ x"
         );
     }
 
+    fn read_tool() -> Value {
+        json!({
+            "type": "function",
+            "function": {
+                "name": "read",
+                "description": "Read a file",
+                "parameters": {"type": "object", "properties": {}},
+            },
+        })
+    }
+
     fn chat_session<'a>(
         affinity: &'a str,
         effort: Option<&'a str>,
@@ -5425,5 +5585,241 @@ x"
         )
         .unwrap();
         assert_eq!(body["parallel_tool_calls"], json!(false));
+    }
+
+    fn chat_marker_body(
+        config: &ProviderConfig,
+        messages: &[ChatMessage],
+        tools: &[Value],
+        cache_ttl: Option<&str>,
+    ) -> (Value, Vec<Value>) {
+        let mut serialized = serde_json::to_value(messages).unwrap();
+        normalize_function_arguments(&mut serialized);
+        let mut serialized_tools = tools.to_vec();
+        let session = chat_session("session_123", None, None, None, cache_ttl);
+        apply_openai_chat_cache_markers(
+            &mut serialized,
+            &mut serialized_tools,
+            messages,
+            config,
+            Some(session),
+        );
+        (serialized, serialized_tools)
+    }
+
+    #[test]
+    fn openai_chat_digitalocean_and_openrouter_cache_markers() {
+        let digitalocean = ProviderConfig {
+            mode: "digitalocean".to_string(),
+            base_url: "https://inference.do-ai.run/v1".to_string(),
+            api_key: "test".to_string(),
+            model: "anthropic-claude-fable-5.1".to_string(),
+        };
+        let (messages, tools) = chat_marker_body(
+            &digitalocean,
+            &[
+                ChatMessage::system("Base agent"),
+                ChatMessage::user("Hello"),
+            ],
+            &[read_tool()],
+            None,
+        );
+        assert_eq!(
+            messages,
+            json!([
+                {
+                    "role": "system",
+                    "content": [{
+                        "type": "text",
+                        "text": "Base agent",
+                        "cache_control": {"type": "ephemeral"},
+                    }],
+                },
+                {
+                    "role": "user",
+                    "content": [{
+                        "type": "text",
+                        "text": "Hello",
+                        "cache_control": {"type": "ephemeral"},
+                    }],
+                },
+            ])
+        );
+        assert_eq!(tools[0]["cache_control"], json!({"type": "ephemeral"}));
+
+        let openrouter = ProviderConfig {
+            mode: "openrouter".to_string(),
+            base_url: "https://openrouter.ai/api/v1".to_string(),
+            api_key: "test".to_string(),
+            model: "~anthropic/claude-sonnet-latest".to_string(),
+        };
+        let (messages, tools) = chat_marker_body(
+            &openrouter,
+            &[
+                ChatMessage::system("Base agent"),
+                ChatMessage::user("Hello"),
+            ],
+            &[read_tool()],
+            Some("1h"),
+        );
+        assert_eq!(
+            messages[0]["content"],
+            json!([{
+                "type": "text",
+                "text": "Base agent",
+                "cache_control": {"type": "ephemeral", "ttl": "1h"},
+            }])
+        );
+        assert_eq!(
+            messages[1]["content"][0]["cache_control"],
+            json!({"type": "ephemeral", "ttl": "1h"})
+        );
+        assert_eq!(
+            tools[0]["cache_control"],
+            json!({"type": "ephemeral", "ttl": "1h"})
+        );
+    }
+
+    #[test]
+    fn openai_chat_qwen_cache_markers_skip_tools_and_mark_tool_results() {
+        let qwen = ProviderConfig {
+            mode: "openrouter".to_string(),
+            base_url: "https://openrouter.ai/api/v1".to_string(),
+            api_key: "test".to_string(),
+            model: "qwen/qwen3-coder-plus".to_string(),
+        };
+        let (messages, tools) = chat_marker_body(
+            &qwen,
+            &[
+                ChatMessage::system("Base agent"),
+                ChatMessage::user("Call the tool"),
+                ChatMessage::assistant_tool_calls(
+                    None,
+                    vec![ToolCall::function("call_1", "lookup", "{}")],
+                ),
+                ChatMessage::tool("call_1", "Done"),
+            ],
+            &[read_tool()],
+            None,
+        );
+        assert!(tools[0].get("cache_control").is_none());
+        assert_eq!(
+            messages[0]["content"],
+            json!([{
+                "type": "text",
+                "text": "Base agent",
+                "cache_control": {"type": "ephemeral"},
+            }])
+        );
+        assert_eq!(messages[1]["content"], json!("Call the tool"));
+        assert_eq!(
+            messages[3]["content"],
+            json!([{
+                "type": "text",
+                "text": "Done",
+                "cache_control": {"type": "ephemeral"},
+            }])
+        );
+
+        let (messages, tools) = chat_marker_body(
+            &qwen,
+            &[
+                ChatMessage::system("Base agent"),
+                ChatMessage::user("Hello"),
+            ],
+            &[read_tool()],
+            None,
+        );
+        assert!(tools[0].get("cache_control").is_none());
+        assert_eq!(
+            messages[1]["content"][0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+    }
+
+    #[test]
+    fn openai_chat_implicit_route_emits_no_markers() {
+        let config = ProviderConfig {
+            mode: "openrouter".to_string(),
+            base_url: "https://openrouter.ai/api/v1".to_string(),
+            api_key: "test".to_string(),
+            model: "openai/gpt-5-mini".to_string(),
+        };
+        let (messages, tools) = chat_marker_body(
+            &config,
+            &[
+                ChatMessage::system("Base agent"),
+                ChatMessage::user("Hello"),
+            ],
+            &[read_tool()],
+            Some("1h"),
+        );
+        assert_eq!(
+            messages,
+            json!([
+                {"role": "system", "content": "Base agent"},
+                {"role": "user", "content": "Hello"},
+            ])
+        );
+        assert!(tools[0].get("cache_control").is_none());
+
+        let mut body = json!({"messages": messages, "tools": tools});
+        let session = chat_session("session_123", None, None, None, Some("1h"));
+        apply_openai_chat_options(&mut body, &config, true, Some(session)).unwrap();
+        assert_eq!(body["prompt_cache_options"], json!({"ttl": "1h"}));
+        assert_eq!(body["prompt_cache_key"], json!("session_123"));
+    }
+
+    #[test]
+    fn openai_chat_marks_wrapped_system_updates_and_assistant_text() {
+        let config = ProviderConfig {
+            mode: "openrouter".to_string(),
+            base_url: "https://openrouter.ai/api/v1".to_string(),
+            api_key: "test".to_string(),
+            model: "anthropic/claude-sonnet-4.6".to_string(),
+        };
+        let (messages, tools) = chat_marker_body(
+            &config,
+            &[
+                ChatMessage::system("Base agent"),
+                ChatMessage::user("Start"),
+                ChatMessage::system("Updated instructions"),
+            ],
+            &[read_tool()],
+            None,
+        );
+        assert_eq!(tools[0]["cache_control"], json!({"type": "ephemeral"}));
+        assert_eq!(
+            messages[0]["content"][0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+        assert_eq!(messages.as_array().unwrap().len(), 2);
+        assert_eq!(
+            messages[1]["content"],
+            json!([
+                {"type": "text", "text": "Start"},
+                {
+                    "type": "text",
+                    "text": "<system-update>\nUpdated instructions\n</system-update>",
+                    "cache_control": {"type": "ephemeral"},
+                },
+            ])
+        );
+
+        let (messages, _) = chat_marker_body(
+            &config,
+            &[ChatMessage::user("Hi"), ChatMessage::assistant("Reply")],
+            &[],
+            None,
+        );
+        assert_eq!(messages[0]["content"], json!("Hi"));
+        assert_eq!(
+            messages[1]["content"],
+            json!([{
+                "type": "text",
+                "text": "Reply",
+                "cache_control": {"type": "ephemeral"},
+            }])
+        );
     }
 }

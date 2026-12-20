@@ -287,9 +287,10 @@ and are replayed only for the producing provider/model/route (upstream
 and applies native Chat options (custom reasoning effort strings, verbosity,
 service tier, parallel tool calls only with active tools, metadata, safety
 identifier, and `store` only on OpenAI/Azure hosts), request cache TTL as
-`prompt_cache_options`/`prompt_cache_retention` when the route has no explicit
-markers, and affinity `prompt_cache_key` on affinity-capable provider routes;
-gateway inline `cache_control` markers remain unrepresented.
+`prompt_cache_options`/`prompt_cache_retention` on routes without explicit
+markers, affinity `prompt_cache_key` on affinity-capable provider routes, and
+gateway inline `cache_control` markers (DigitalOcean, OpenRouter/Vercel
+Anthropic aliases, and Qwen system/message targets without tool markers).
 `gemini` (or `google`) speaks Google's `:streamGenerateContent?alt=sse` API with
 `x-goog-api-key`, `systemInstruction`, inline media, function declarations and
 responses (including tool-result media nested in function-response parts on

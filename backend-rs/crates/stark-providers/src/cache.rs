@@ -11,6 +11,29 @@ use crate::ChatMessage;
 
 pub(crate) const MAX_BREAKPOINTS: usize = 4;
 
+/// Cache policies a route accepts for inline markers (upstream
+/// `Capabilities.cache.explicit.targets`). `QWEN` caches tools with the system
+/// prompt and takes no tool breakpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CacheTargets {
+    pub tools: bool,
+    pub system: bool,
+    pub messages: bool,
+}
+
+impl CacheTargets {
+    pub(crate) const ALL: Self = Self {
+        tools: true,
+        system: true,
+        messages: true,
+    };
+    pub(crate) const SYSTEM_AND_MESSAGES: Self = Self {
+        tools: false,
+        system: true,
+        messages: true,
+    };
+}
+
 /// Object-form `messages` placement, mirroring upstream `CachePolicyObject`.
 #[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -201,6 +224,15 @@ pub(crate) fn build_plan(
     messages: &[ChatMessage],
     tool_count: usize,
 ) -> CachePlan {
+    build_plan_with_targets(setting, messages, tool_count, CacheTargets::ALL)
+}
+
+pub(crate) fn build_plan_with_targets(
+    setting: &CacheSetting,
+    messages: &[ChatMessage],
+    tool_count: usize,
+    targets: CacheTargets,
+) -> CachePlan {
     let policy = setting.resolve();
     let mut budget = MAX_BREAKPOINTS;
     let has_system = messages
@@ -209,11 +241,11 @@ pub(crate) fn build_plan(
     let mut system = vec![false; usize::from(has_system)];
     let mut tools = false;
 
-    if policy.tools && tool_count > 0 && budget > 0 {
+    if targets.tools && policy.tools && tool_count > 0 && budget > 0 {
         tools = true;
         budget -= 1;
     }
-    if policy.system && !system.is_empty() && budget > 0 {
+    if targets.system && policy.system && !system.is_empty() && budget > 0 {
         system[0] = true;
         budget -= 1;
         let last = system.len() - 1;
@@ -225,7 +257,9 @@ pub(crate) fn build_plan(
 
     let logical_start = usize::from(has_system);
     let mut marks = vec![MessageMark::None; messages.len()];
-    if let Some(strategy) = &policy.messages {
+    if targets.messages
+        && let Some(strategy) = &policy.messages
+    {
         match strategy {
             ResolvedMessagesPolicy::Tail(count) => {
                 let logical_len = messages.len() - logical_start;

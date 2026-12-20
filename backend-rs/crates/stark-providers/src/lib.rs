@@ -2676,6 +2676,42 @@ fn apply_openai_chat_options(
     {
         body["safety_identifier"] = json!(safety_identifier);
     }
+    for (native_key, body_key) in [
+        ("topP", "top_p"),
+        ("frequencyPenalty", "frequency_penalty"),
+        ("presencePenalty", "presence_penalty"),
+    ] {
+        if let Some(value) = native
+            .and_then(|native| native.get(native_key))
+            .and_then(Value::as_f64)
+        {
+            body[body_key] = json!(value);
+        }
+    }
+    if let Some(seed) = native
+        .and_then(|native| native.get("seed"))
+        .and_then(Value::as_i64)
+    {
+        body["seed"] = json!(seed);
+    }
+    if let Some(stop) = native
+        .and_then(|native| native.get("stop"))
+        .and_then(Value::as_array)
+        .filter(|items| !items.is_empty() && items.iter().all(Value::is_string))
+    {
+        body["stop"] = Value::Array(stop.clone());
+    }
+    if has_tools && let Some(choice) = native.and_then(|native| native.get("toolChoice")) {
+        let choice = match crate::parse_tool_choice(choice)? {
+            crate::ToolChoice::Auto { .. } => json!("auto"),
+            crate::ToolChoice::None { .. } => json!("none"),
+            crate::ToolChoice::Required { .. } => json!("required"),
+            crate::ToolChoice::Tool { name, .. } => {
+                json!({"type": "function", "function": {"name": name}})
+            }
+        };
+        body["tool_choice"] = choice;
+    }
 
     Ok(())
 }
@@ -5562,6 +5598,68 @@ x"
         assert_eq!(body["safety_identifier"], json!("user-hash"));
         assert!(body.get("top_logprobs").is_none());
         assert!(body.get("text").is_none());
+
+        let generation_native = json!({
+            "topP": 0.8,
+            "frequencyPenalty": 0.25,
+            "presencePenalty": -0.25,
+            "seed": 42,
+            "stop": ["STOP", "END"],
+            "toolChoice": {"type": "tool", "name": "read"},
+        });
+        let mut body = json!({});
+        apply_openai_chat_options(
+            &mut body,
+            &config,
+            true,
+            Some(chat_session(
+                "session_123",
+                None,
+                None,
+                Some(&generation_native),
+                None,
+            )),
+        )
+        .unwrap();
+        assert_eq!(body["top_p"], json!(0.8));
+        assert_eq!(body["frequency_penalty"], json!(0.25));
+        assert_eq!(body["presence_penalty"], json!(-0.25));
+        assert_eq!(body["seed"], json!(42));
+        assert_eq!(body["stop"], json!(["STOP", "END"]));
+        assert_eq!(
+            body["tool_choice"],
+            json!({"type": "function", "function": {"name": "read"}})
+        );
+        let mut no_tools = json!({});
+        apply_openai_chat_options(
+            &mut no_tools,
+            &config,
+            false,
+            Some(chat_session(
+                "session_123",
+                None,
+                None,
+                Some(&json!({"toolChoice": "none"})),
+                None,
+            )),
+        )
+        .unwrap();
+        assert!(no_tools.get("tool_choice").is_none());
+        assert!(
+            apply_openai_chat_options(
+                &mut no_tools,
+                &config,
+                true,
+                Some(chat_session(
+                    "session_123",
+                    None,
+                    None,
+                    Some(&json!({"toolChoice": {"type": "sometimes"}})),
+                    None,
+                )),
+            )
+            .is_err()
+        );
 
         let compatible = ProviderConfig {
             mode: "custom".to_string(),

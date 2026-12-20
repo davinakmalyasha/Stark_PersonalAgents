@@ -258,8 +258,10 @@ helpers, Code Mode `llm()`, warming pings, group planning, and session
 summarize, while model-level `settings.cache.ttl` flows as the request cache
 TTL across the same flows. Anthropic decodes its typed options (`thinking`,
 `effort`, `output_config`, `contextManagement`,
-cache/metadata/container/service-tier/speed/geo) and passes unknown native keys
-through at the top level as upstream `withNative` does. Its request cache
+cache/metadata/container/service-tier/speed/geo) plus generation options and
+`toolChoice` (`top_p`, `top_k`, `stop_sequences`, mode/tool choice with
+`disable_parallel_tool_use`) from model native settings, and passes unknown
+native keys through at the top level as upstream `withNative` does. Its request cache
 policy defaults to upstream `"auto"`: Anthropic `cache_control` markers are
 allocated in tools -> system -> messages order (last tool, system boundaries,
 conversation tail), and Bedrock emits positional `cachePoint` markers for
@@ -286,7 +288,9 @@ prompt-cache TTL options (`prompt_cache_options` / `prompt_cache_retention`),
 affinity-based `prompt_cache_key`, and native Responses provider options
 (store/include, metadata/safety/stream options, top-logprobs, truncation,
 service-tier, reasoning mode/context/summary, allowed-tools choice, context
-management and persistent-reasoning body shape), and maps
+management and persistent-reasoning body shape), request generation options
+(`top_p`, `presence_penalty`, `frequency_penalty`) and `toolChoice` from model
+native settings, and maps
 `response.*` item and tool-argument deltas, merged usage, errors and
 completed/incomplete stop reasons into the same canonical events. Reasoning
 parts persist their flat provider-native replay state in rollouts and history
@@ -294,7 +298,9 @@ and are replayed only for the producing provider/model/route (upstream
 `canReplay`); OpenAI Chat replays readable reasoning as `reasoning_content`
 and applies native Chat options (custom reasoning effort strings, verbosity,
 service tier, parallel tool calls only with active tools, metadata, safety
-identifier, and `store` only on OpenAI/Azure hosts), request cache TTL as
+identifier, and `store` only on OpenAI/Azure hosts), generation options
+(`top_p`, penalties, `seed`, `stop`) and `toolChoice` (only with active tools),
+request cache TTL as
 `prompt_cache_options`/`prompt_cache_retention` on routes without explicit
 markers, affinity `prompt_cache_key` on affinity-capable provider routes, and
 gateway inline `cache_control` markers (DigitalOcean, OpenRouter/Vercel

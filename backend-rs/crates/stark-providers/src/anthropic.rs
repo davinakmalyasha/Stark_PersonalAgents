@@ -406,7 +406,47 @@ struct AnthropicNativeOptions {
     container: Option<Value>,
     inference_geo: Option<String>,
     cache_control: Option<Value>,
+    top_p: Option<f64>,
+    top_k: Option<Value>,
+    stop: Option<Vec<String>>,
+    tool_choice: Option<crate::ToolChoice>,
     passthrough: Map<String, Value>,
+}
+
+fn lower_tool_choice(choice: &crate::ToolChoice) -> Value {
+    let mut output = Map::new();
+    match choice {
+        crate::ToolChoice::Auto {
+            disable_parallel_tool_use,
+        } => {
+            output.insert("type".to_string(), json!("auto"));
+            if let Some(disable) = disable_parallel_tool_use {
+                output.insert("disable_parallel_tool_use".to_string(), json!(disable));
+            }
+        }
+        crate::ToolChoice::None { .. } => {
+            output.insert("type".to_string(), json!("none"));
+        }
+        crate::ToolChoice::Required {
+            disable_parallel_tool_use,
+        } => {
+            output.insert("type".to_string(), json!("any"));
+            if let Some(disable) = disable_parallel_tool_use {
+                output.insert("disable_parallel_tool_use".to_string(), json!(disable));
+            }
+        }
+        crate::ToolChoice::Tool {
+            name,
+            disable_parallel_tool_use,
+        } => {
+            output.insert("type".to_string(), json!("tool"));
+            output.insert("name".to_string(), json!(name));
+            if let Some(disable) = disable_parallel_tool_use {
+                output.insert("disable_parallel_tool_use".to_string(), json!(disable));
+            }
+        }
+    }
+    Value::Object(output)
 }
 
 fn parse_thinking_block_binding(value: &Value) -> Result<Value, ProviderError> {
@@ -669,7 +709,7 @@ fn parse_native_options(native: Option<&Value>) -> Result<AnthropicNativeOptions
     let object = native
         .as_object()
         .ok_or_else(|| invalid_request("Anthropic Messages provider options must be an object"))?;
-    const KNOWN: [&str; 14] = [
+    const KNOWN: [&str; 18] = [
         "contextManagement",
         "thinking",
         "effort",
@@ -684,6 +724,10 @@ fn parse_native_options(native: Option<&Value>) -> Result<AnthropicNativeOptions
         "cacheControl",
         "output_config",
         "outputConfig",
+        "topP",
+        "topK",
+        "stop",
+        "toolChoice",
     ];
     for (key, value) in object {
         if !KNOWN.contains(&key.as_str()) {
@@ -749,6 +793,38 @@ fn parse_native_options(native: Option<&Value>) -> Result<AnthropicNativeOptions
         .or_else(|| object.get("cacheControl"))
     {
         parsed.cache_control = Some(parse_cache_control(cache_control)?);
+    }
+    if let Some(top_p) = object.get("topP") {
+        let Some(value) = top_p.as_f64() else {
+            return Err(invalid_request("Anthropic Messages topP must be a number"));
+        };
+        parsed.top_p = Some(value);
+    }
+    if let Some(top_k) = object.get("topK") {
+        if !top_k.is_number() {
+            return Err(invalid_request("Anthropic Messages topK must be a number"));
+        }
+        parsed.top_k = Some(top_k.clone());
+    }
+    if let Some(stop) = object.get("stop") {
+        let Some(items) = stop.as_array() else {
+            return Err(invalid_request(
+                "Anthropic Messages stop must be an array of strings",
+            ));
+        };
+        let mut sequences = Vec::with_capacity(items.len());
+        for item in items {
+            let Some(sequence) = item.as_str() else {
+                return Err(invalid_request(
+                    "Anthropic Messages stop must be an array of strings",
+                ));
+            };
+            sequences.push(sequence.to_string());
+        }
+        parsed.stop = Some(sequences);
+    }
+    if let Some(tool_choice) = object.get("toolChoice") {
+        parsed.tool_choice = Some(crate::parse_tool_choice(tool_choice)?);
     }
     Ok(parsed)
 }
@@ -1144,10 +1220,27 @@ pub(crate) fn build_body(input: &RequestBody<'_>) -> Result<Value, ProviderError
     body.insert("messages".to_string(), Value::Array(messages));
     if !tools.is_empty() {
         body.insert("tools".to_string(), Value::Array(tools));
+        if let Some(tool_choice) = &options.tool_choice {
+            body.insert("tool_choice".to_string(), lower_tool_choice(tool_choice));
+        }
     }
     body.insert("stream".to_string(), json!(true));
     body.insert("max_tokens".to_string(), json!(input.max_tokens));
     body.insert("temperature".to_string(), json!(input.temperature));
+    if let Some(top_p) = options.top_p {
+        let top_p = if top_p.fract() == 0.0 && top_p.abs() <= 9_007_199_254_740_992.0 {
+            json!(top_p as i64)
+        } else {
+            json!(top_p)
+        };
+        body.insert("top_p".to_string(), top_p);
+    }
+    if let Some(top_k) = options.top_k {
+        body.insert("top_k".to_string(), top_k);
+    }
+    if let Some(stop) = options.stop {
+        body.insert("stop_sequences".to_string(), json!(stop));
+    }
     if let Some(thinking) = thinking {
         body.insert("thinking".to_string(), thinking.to_value());
     }
@@ -3837,5 +3930,97 @@ mod tests {
             "{incomplete}"
         );
         assert!(!incomplete.is_retryable());
+    }
+
+    #[test]
+    fn lowers_generation_options_and_tool_choice_from_native() {
+        let config = test_config("anthropic", "claude-sonnet-4-6");
+        let tools = vec![read_tool()];
+        let native = json!({
+            "topP": 0.8,
+            "topK": 40,
+            "stop": ["STOP", "END"],
+            "toolChoice": {
+                "type": "tool",
+                "name": "read",
+                "disableParallelToolUse": true,
+            },
+        });
+        let body = build_body(&RequestBody {
+            config: &config,
+            messages: &[ChatMessage::user("hi")],
+            tools: &tools,
+            temperature: 0.2,
+            effort: None,
+            max_tokens: DEFAULT_MAX_TOKENS,
+            native: Some(&native),
+            cache: CacheSetting::None,
+        })
+        .unwrap();
+        assert_eq!(body["top_p"], json!(0.8));
+        assert_eq!(body["top_k"], json!(40));
+        assert_eq!(body["stop_sequences"], json!(["STOP", "END"]));
+        assert_eq!(
+            body["tool_choice"],
+            json!({"type": "tool", "name": "read", "disable_parallel_tool_use": true})
+        );
+
+        for (choice, expected) in [
+            (json!("auto"), json!({"type": "auto"})),
+            (json!("none"), json!({"type": "none"})),
+            (json!("required"), json!({"type": "any"})),
+            (
+                json!({"type": "auto", "disableParallelToolUse": false}),
+                json!({"type": "auto", "disable_parallel_tool_use": false}),
+            ),
+        ] {
+            let body = build_body(&RequestBody {
+                config: &config,
+                messages: &[ChatMessage::user("hi")],
+                tools: &tools,
+                temperature: 0.0,
+                effort: None,
+                max_tokens: DEFAULT_MAX_TOKENS,
+                native: Some(&json!({"toolChoice": choice})),
+                cache: CacheSetting::None,
+            })
+            .unwrap();
+            assert_eq!(body["tool_choice"], expected, "{choice}");
+        }
+        let no_tools = build_body(&RequestBody {
+            config: &config,
+            messages: &[ChatMessage::user("hi")],
+            tools: &[],
+            temperature: 0.0,
+            effort: None,
+            max_tokens: DEFAULT_MAX_TOKENS,
+            native: Some(&json!({"toolChoice": "required"})),
+            cache: CacheSetting::None,
+        })
+        .unwrap();
+        assert!(no_tools.get("tool_choice").is_none());
+
+        for malformed in [
+            json!({"topP": "fast"}),
+            json!({"topK": "many"}),
+            json!({"stop": "END"}),
+            json!({"stop": [1]}),
+            json!({"toolChoice": {"type": "sometimes"}}),
+        ] {
+            assert!(
+                build_body(&RequestBody {
+                    config: &config,
+                    messages: &[ChatMessage::user("hi")],
+                    tools: &tools,
+                    temperature: 0.0,
+                    effort: None,
+                    max_tokens: DEFAULT_MAX_TOKENS,
+                    native: Some(&malformed),
+                    cache: CacheSetting::None,
+                })
+                .is_err(),
+                "malformed options must fail: {malformed}"
+            );
+        }
     }
 }

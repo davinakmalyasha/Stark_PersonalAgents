@@ -182,6 +182,10 @@ struct ParsedNativeOptions {
     persistent_deadline: Option<String>,
     include_present: bool,
     include: Option<Vec<Value>>,
+    top_p: Option<f64>,
+    frequency_penalty: Option<f64>,
+    presence_penalty: Option<f64>,
+    tool_choice: Option<crate::ToolChoice>,
 }
 
 fn parse_metadata_field(value: &Value) -> Option<Value> {
@@ -383,6 +387,12 @@ fn parse_native_options(
             parsed.include = Some(items.clone());
         }
     }
+    parsed.top_p = object.get("topP").and_then(Value::as_f64);
+    parsed.frequency_penalty = object.get("frequencyPenalty").and_then(Value::as_f64);
+    parsed.presence_penalty = object.get("presencePenalty").and_then(Value::as_f64);
+    if let Some(tool_choice) = object.get("toolChoice") {
+        parsed.tool_choice = Some(crate::parse_tool_choice(tool_choice)?);
+    }
     Ok(parsed)
 }
 
@@ -546,6 +556,15 @@ pub(crate) fn build_body(input: &RequestBody<'_>) -> Result<Value, ProviderError
         body.insert("max_output_tokens".to_string(), json!(max_tokens));
     }
     body.insert("temperature".to_string(), json!(input.temperature));
+    for (field, value) in [
+        ("top_p", options.top_p),
+        ("frequency_penalty", options.frequency_penalty),
+        ("presence_penalty", options.presence_penalty),
+    ] {
+        if let Some(value) = value {
+            body.insert(field.to_string(), json!(value));
+        }
+    }
     if let Some(metadata) = options.metadata {
         body.insert("metadata".to_string(), metadata);
     }
@@ -640,10 +659,21 @@ pub(crate) fn build_body(input: &RequestBody<'_>) -> Result<Value, ProviderError
         }
         body.insert("tools".to_string(), Value::Array(tools));
     }
-    if !input.tools.is_empty()
-        && let Some(allowed_tools) = options.allowed_tools
-    {
-        body.insert("tool_choice".to_string(), allowed_tools);
+    if !input.tools.is_empty() {
+        if let Some(allowed_tools) = options.allowed_tools {
+            body.insert("tool_choice".to_string(), allowed_tools);
+        } else if let Some(choice) = &options.tool_choice {
+            let value = match choice {
+                crate::ToolChoice::Auto { .. } => json!("auto"),
+                crate::ToolChoice::None { .. } => json!("none"),
+                crate::ToolChoice::Required { .. } => json!("required"),
+                crate::ToolChoice::Tool { name, .. } => json!({
+                    "type": if input.customs.contains_key(name) { "custom" } else { "function" },
+                    "name": name,
+                }),
+            };
+            body.insert("tool_choice".to_string(), value);
+        }
     }
     Ok(Value::Object(body))
 }
@@ -2505,6 +2535,56 @@ mod tests {
                 .to_string()
                 .contains("persistent reasoning requires truncation: \"disabled\""),
             "{error}"
+        );
+    }
+
+    #[test]
+    fn lowers_generation_options_and_tool_choice_from_native() {
+        let native = json!({
+            "topP": 0.8,
+            "frequencyPenalty": -0.25,
+            "presencePenalty": 0.25,
+            "toolChoice": "none",
+        });
+        let body = native_body(Some(&native), None, None).unwrap();
+        assert_eq!(body["top_p"], json!(0.8));
+        assert_eq!(body["frequency_penalty"], json!(-0.25));
+        assert_eq!(body["presence_penalty"], json!(0.25));
+        assert_eq!(body["tool_choice"], json!("none"));
+
+        for (choice, expected) in [
+            (json!("auto"), json!("auto")),
+            (json!("required"), json!("required")),
+            (
+                json!({"type": "tool", "name": "read"}),
+                json!({"type": "function", "name": "read"}),
+            ),
+        ] {
+            let body = native_body(Some(&json!({"toolChoice": choice})), None, None).unwrap();
+            assert_eq!(body["tool_choice"], expected, "{choice}");
+        }
+        let no_tools = build_body(&RequestBody {
+            config: &test_config("openai", "gpt-5.6"),
+            messages: &[ChatMessage::user("hi")],
+            tools: &[],
+            customs: &HashMap::new(),
+            temperature: 0.0,
+            effort: None,
+            verbosity: None,
+            max_output_tokens: None,
+            cache: CacheSetting::None,
+            affinity: None,
+            native: Some(&json!({"toolChoice": "required"})),
+        })
+        .unwrap();
+        assert!(no_tools.get("tool_choice").is_none());
+        assert!(
+            native_body(
+                Some(&json!({"toolChoice": {"type": "sometimes"}})),
+                None,
+                None
+            )
+            .is_err()
         );
     }
 }

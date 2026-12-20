@@ -125,9 +125,12 @@ The native app is also a background desktop surface:
   opens Stark. Voice finals either stage a reviewable composer draft or send
   immediately, depending on the local **Auto-send voice** preference.
 - **Preferences** (`prefs.rs`) live in `.deep_agents/desktop.json`: island
-  visibility, auto-send, capture exclusion, Start with Windows, and the shared
+  visibility, auto-send, capture exclusion, Start with Windows, the shared
   Parakeet vocabulary (one term per line, optional `|` sounds-like spellings)
-  with its boost. The file is local and is not part of chat exports.
+  with its boost, follow-up behavior, display language, pinch to zoom and
+  spellcheck. Settings › Preferences renders the local General rows and applies
+  the language locale plus root magnify/spellcheck wiring. The file is local
+  and is not part of chat exports.
 - The browser build keeps the in-page voice dialog; native-only overlays, tray
   and global shortcuts are compiled out on wasm.
 

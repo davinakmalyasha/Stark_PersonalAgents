@@ -161,6 +161,20 @@ pub struct LivePrefs {
     /// (upstream Experimental › Find previews, default off).
     #[serde(default)]
     pub find_previews: bool,
+    /// Display language chosen in Settings Preferences (an `opencode_i18n`
+    /// locale id); `None` follows the system languages (upstream `language`).
+    pub language: Option<String>,
+    /// Trackpad pinch / Ctrl-wheel zooms the window (upstream `pinchZoom`;
+    /// off by default).
+    pub pinch_zoom: bool,
+    /// Underline misspelled words while typing (upstream `spellcheck`; on by
+    /// default).
+    #[serde(default = "default_spellcheck")]
+    pub spellcheck: bool,
+}
+
+fn default_spellcheck() -> bool {
+    true
 }
 
 fn default_vocabulary() -> Vec<VocabularyEntry> {
@@ -189,7 +203,78 @@ impl Default for LivePrefs {
             sources: false,
             find_previews: false,
             follow_up: FollowUp::Steer,
+            language: None,
+            pinch_zoom: false,
+            spellcheck: true,
         }
+    }
+}
+
+/// Makes the saved display language current (upstream `language::apply_host`):
+/// `language` when chosen, else the system's languages; headless runs stay in
+/// English so snapshots do not follow the machine.
+pub fn apply_language(prefs: &LivePrefs) {
+    let id = match prefs.language.as_deref() {
+        Some(id)
+            if opencode_i18n::locales()
+                .iter()
+                .any(|locale| locale.id() == id) =>
+        {
+            id
+        }
+        _ if rune::is_headless() => "en",
+        _ => opencode_i18n::detect(),
+    };
+    opencode_i18n::set_locale(id);
+    let tag = opencode_i18n::locale().tag().to_string();
+    let (script, regions) = match tag.as_str() {
+        "zh-Hant" => ("Hant", &["HK", "MO", "TW"][..]),
+        "zh-Hans" => ("Hans", &["CN", "SG"][..]),
+        _ => {
+            rune::text::set_language(Some(&tag));
+            rune::labels::set_locale(opencode_i18n::t!("intl.names.locale"));
+            rune::labels::set_direction(ui_direction());
+            return;
+        }
+    };
+    let languages = rune::system_languages();
+    if let Some(region) = languages
+        .iter()
+        .find_map(|candidate| matching_zh_region(candidate, script, regions))
+    {
+        let regional = format!("{tag}-{}", region.to_ascii_uppercase());
+        rune::text::set_language(Some(&regional));
+    } else {
+        rune::text::set_language(Some(&tag));
+    }
+    rune::labels::set_locale(opencode_i18n::t!("intl.names.locale"));
+    rune::labels::set_direction(ui_direction());
+}
+
+/// Returns `candidate`'s BCP-47 region subtag when `candidate` is a Chinese
+/// tag matching `script` with a region in `regions`.
+fn matching_zh_region<'a>(candidate: &'a str, script: &str, regions: &[&str]) -> Option<&'a str> {
+    let mut parts = candidate.split(['-', '_']);
+    if !parts.next()?.eq_ignore_ascii_case("zh") {
+        return None;
+    }
+    let second = parts.next()?;
+    let region = if second.eq_ignore_ascii_case(script) {
+        parts.next()?
+    } else {
+        second
+    };
+    regions
+        .iter()
+        .any(|allowed| region.eq_ignore_ascii_case(allowed))
+        .then_some(region)
+}
+
+/// The locale's text direction as Rune wants it.
+pub fn ui_direction() -> rune::Direction {
+    match opencode_i18n::direction() {
+        opencode_i18n::Direction::Rtl => rune::Direction::Rtl,
+        opencode_i18n::Direction::Ltr => rune::Direction::Ltr,
     }
 }
 
@@ -660,5 +745,27 @@ mod tests {
         let round: LivePrefs =
             serde_json::from_str(&serde_json::to_string(&parsed).unwrap()).unwrap();
         assert_eq!(round.follow_up, super::FollowUp::Queue);
+    }
+    #[test]
+    fn general_preferences_default_and_round_trip() {
+        let defaults = LivePrefs::default();
+        assert_eq!(defaults.language, None);
+        assert!(!defaults.pinch_zoom, "pinch zoom defaults off");
+        assert!(defaults.spellcheck, "spellcheck defaults on");
+        let parsed: LivePrefs =
+            serde_json::from_str(r#"{"pinch_zoom":true,"spellcheck":false,"language":"de"}"#)
+                .unwrap();
+        assert_eq!(parsed.language.as_deref(), Some("de"));
+        assert!(parsed.pinch_zoom);
+        assert!(!parsed.spellcheck);
+        let legacy: LivePrefs = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.language, defaults.language);
+        assert_eq!(legacy.pinch_zoom, defaults.pinch_zoom);
+        assert_eq!(legacy.spellcheck, defaults.spellcheck);
+        let round: LivePrefs =
+            serde_json::from_str(&serde_json::to_string(&parsed).unwrap()).unwrap();
+        assert_eq!(round.language.as_deref(), Some("de"));
+        assert!(round.pinch_zoom);
+        assert!(!round.spellcheck);
     }
 }

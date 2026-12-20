@@ -458,6 +458,12 @@ impl std::fmt::Debug for SettingsState {
 pub trait SettingsHost {
     fn settings(&self) -> &SettingsState;
     fn settings_mut(&mut self) -> &mut SettingsState;
+
+    /// Toggle pinch to zoom; hosts that own a window zoom restore the saved
+    /// level when turning it off.
+    fn set_pinch_zoom(&mut self, on: bool) {
+        self.settings_mut().set_pinch_zoom(on);
+    }
 }
 
 impl SettingsState {
@@ -483,6 +489,37 @@ impl SettingsState {
     /// Toggle screen-capture exclusion for the island.
     pub fn set_island_capture_exclusion(&mut self, on: bool) {
         self.live.exclude_from_capture = on;
+        crate::prefs::save(&self.live);
+    }
+
+    /// Set the display language and persist; switches the shared locale.
+    pub fn set_language(&mut self, id: &str) {
+        if opencode_i18n::locales()
+            .iter()
+            .all(|locale| locale.id() != id)
+        {
+            return;
+        }
+        self.live.language = Some(id.to_string());
+        crate::prefs::apply_language(&self.live);
+        crate::prefs::save(&self.live);
+    }
+
+    /// Toggle trackpad pinch / Ctrl-wheel zoom and persist.
+    pub fn set_pinch_zoom(&mut self, on: bool) {
+        if self.live.pinch_zoom == on {
+            return;
+        }
+        self.live.pinch_zoom = on;
+        crate::prefs::save(&self.live);
+    }
+
+    /// Toggle spelling underlines and persist.
+    pub fn set_spellcheck(&mut self, on: bool) {
+        if self.live.spellcheck == on {
+            return;
+        }
+        self.live.spellcheck = on;
         crate::prefs::save(&self.live);
     }
 
@@ -1269,6 +1306,47 @@ fn timeline_width_choice<S: SettingsHost + 'static>(
     )
 }
 
+/// Language row (upstream `settings.general.row.language`): the whole card
+/// cycles through `opencode_i18n::locales()`; the trailing label names the
+/// current language in its own catalog.
+fn language_row<S: SettingsHost + 'static>(_live: &crate::prefs::LivePrefs) -> El {
+    let current_id = opencode_i18n::locale().id().to_string();
+    let current_label = opencode_i18n::locale().label().to_string();
+    let locales = opencode_i18n::locales();
+    let next_id = if locales.is_empty() {
+        current_id.clone()
+    } else {
+        let index = locales
+            .iter()
+            .position(|locale| locale.id() == current_id)
+            .map_or(0, |index| (index + 1) % locales.len());
+        locales[index].id().to_string()
+    };
+    row_card("settings-language")
+        .items_center()
+        .on_press(move |s: &mut S, tx: &mut rune::Tx| {
+            s.settings_mut().set_language(&next_id);
+            tx.instant();
+        })
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .child(heading(opencode_i18n::t!(
+                    "settings.general.row.language.title"
+                )))
+                .child(muted(opencode_i18n::t!(
+                    "settings.general.row.language.description"
+                ))),
+        )
+        .child(
+            text(current_label)
+                .key("settings-language-select")
+                .font(text_style(11.0, 500.0))
+                .color(ink("#3ddc97")),
+        )
+}
+
 /// Follow-up behavior row (upstream `settings.general.row.followUpBehavior`):
 /// the whole card cycles Steer ↔ Queue, with the description naming the
 /// alternate chord from the canonical keymap.
@@ -1773,7 +1851,6 @@ pub fn settings_sheet<S: SettingsHost + 'static>(s: &SettingsState, width: f32, 
                 s.settings_mut().set_island_capture_exclusion(next);
             },
         ))
-        .child(follow_up_row::<S>(&s.live))
         .child(heading(opencode_i18n::t!(
             "settings.timeline.row.width.title"
         )))
@@ -1883,6 +1960,37 @@ pub fn settings_sheet<S: SettingsHost + 'static>(s: &SettingsState, width: f32, 
             },
         ));
     }
+
+    // Preferences (upstream Settings › General): language, follow-up behavior,
+    // pinch to zoom and spellcheck are local preferences persisted in
+    // `.deep_agents/desktop.json`.
+    let preferences = section("settings-section-general")
+        .child(section_head(
+            opencode_i18n::t!("settings.tab.preferences"),
+            icon_settings(13.0, ink("#71717a")),
+        ))
+        .child(language_row::<S>(&s.live))
+        .child(follow_up_row::<S>(&s.live))
+        .child(toggle_row::<S>(
+            "settings-pinch-zoom",
+            opencode_i18n::t!("settings.general.row.pinchZoom.title"),
+            opencode_i18n::t!("settings.general.row.pinchZoom.description"),
+            s.live.pinch_zoom,
+            |s: &mut S, _tx: &mut rune::Tx| {
+                let next = !s.settings().live.pinch_zoom;
+                s.set_pinch_zoom(next);
+            },
+        ))
+        .child(toggle_row::<S>(
+            "settings-spellcheck",
+            opencode_i18n::t!("settings.general.row.spellcheck.title"),
+            opencode_i18n::t!("settings.general.row.spellcheck.description"),
+            s.live.spellcheck,
+            |s: &mut S, _tx: &mut rune::Tx| {
+                let next = !s.settings().live.spellcheck;
+                s.settings_mut().set_spellcheck(next);
+            },
+        ));
 
     // App updates (upstream `action.ts` + the `plugin.updater` stores).
     let updates = section("settings-section-updates")
@@ -2245,6 +2353,7 @@ pub fn settings_sheet<S: SettingsHost + 'static>(s: &SettingsState, width: f32, 
         .scroll(rune::ScrollSpec {
             stick_bottom: false,
         })
+        .child(preferences)
         .child(live)
         .child(updates)
         .child(backup)
@@ -2408,6 +2517,39 @@ mod tests {
             h,
             reduced: false,
         }
+    }
+
+    #[test]
+    fn preferences_rows_render_language_pinch_and_spellcheck() {
+        let mut host = host(1280.0, 900.0);
+        host.settings.live.pinch_zoom = true;
+        host.settings.live.spellcheck = false;
+        let env = Env::new(true, 1.0);
+        let mut rt = Runtime::new(host, view, (1280.0, 900.0), env);
+        rt.frame(0.0);
+        for key in [
+            "settings-section-general",
+            "settings-language",
+            "settings-language-select",
+            "settings-follow-up-behavior",
+            "settings-pinch-zoom",
+            "settings-spellcheck",
+        ] {
+            assert!(rt.find(key).is_some(), "{key} mounted");
+        }
+        let label = rt
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("settings-language-select"))
+            .and_then(|element| element.text);
+        assert_eq!(
+            label.as_deref(),
+            Some(opencode_i18n::locale().label()),
+            "language label names the current locale"
+        );
+        assert_eq!(rt.state.settings.live.language, None);
+        assert!(rt.state.settings.live.pinch_zoom);
+        assert!(!rt.state.settings.live.spellcheck);
     }
 
     #[test]

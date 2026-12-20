@@ -343,6 +343,10 @@ pub struct ShellState {
     pub audio_owner: String,
     /// Last audio-engine revision, so a load failure/end repaints once.
     pub audio_rev: u64,
+    /// User interface zoom (upstream `App.zoom`; 1.0 is 100%).
+    pub zoom: f32,
+    /// Trackpad pinch / Ctrl-wheel gesture state (upstream `zoom_pinch`).
+    pub zoom_pinch: crate::zoom::Pinch,
     /// Native Stark Island, tray, shortcuts and background presence.
     pub presence: crate::presence::PresenceState,
     /// A cloud handoff waiting for the backend switch to finish, then opening
@@ -396,6 +400,7 @@ impl std::fmt::Debug for ShellState {
             .field("fullscreen_video_open", &self.fullscreen_video.is_open())
             .field("audio_owner", &self.audio_owner)
             .field("audio_rev", &self.audio_rev)
+            .field("zoom", &self.zoom)
             .field("presence", &self.presence)
             .field("attached_runs", &self.attached_runs)
             .finish_non_exhaustive()
@@ -435,6 +440,8 @@ impl Clone for ShellState {
             fullscreen_video: crate::video_fullscreen::FullscreenState::default(),
             audio_owner: self.audio_owner.clone(),
             audio_rev: self.audio_rev,
+            zoom: self.zoom,
+            zoom_pinch: crate::zoom::Pinch::default(),
             presence: self.presence.clone(),
             pending_cloud_open: self.pending_cloud_open.clone(),
             attached_runs: self.attached_runs.clone(),
@@ -491,6 +498,8 @@ impl Default for ShellState {
             fullscreen_video: crate::video_fullscreen::FullscreenState::default(),
             audio_owner: "main".to_string(),
             audio_rev: 0,
+            zoom: 1.0,
+            zoom_pinch: crate::zoom::Pinch::default(),
             presence: crate::presence::PresenceState::default(),
             pending_cloud_open: None,
             attached_runs: std::collections::HashMap::new(),
@@ -511,6 +520,32 @@ impl crate::settings::SettingsHost for ShellState {
     }
     fn settings_mut(&mut self) -> &mut crate::settings::SettingsState {
         &mut self.settings
+    }
+    fn set_pinch_zoom(&mut self, on: bool) {
+        self.apply_pinch_zoom(on);
+    }
+}
+
+impl ShellState {
+    /// Toggle pinch to zoom; turning it off restores the level a pinch moved off.
+    pub fn apply_pinch_zoom(&mut self, on: bool) {
+        self.settings.set_pinch_zoom(on);
+        if !on {
+            self.zoom_pinch.restore_level(&mut self.zoom);
+        }
+    }
+
+    /// Root magnify handler (trackpad pinch / Ctrl-wheel).
+    pub fn pinch(&mut self, ev: rune::MagnifyEvent, tx: &mut rune::Tx) -> bool {
+        let now = crate::clock::now_millis() as f64 / 1000.0;
+        crate::zoom::handle_pinch(
+            &mut self.zoom,
+            &mut self.zoom_pinch,
+            self.settings.live.pinch_zoom,
+            ev,
+            now,
+            tx,
+        )
     }
 }
 
@@ -2088,6 +2123,8 @@ pub fn shell_view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     // in Rune's AppKit-style default. One window-wide opt-in replaces the old
     // per-button `EnterPress` helper across the whole shell.
     cx.press_on_return();
+    let zoom = crate::zoom::effective_zoom(s.zoom, cx.system_text_scale());
+    cx.zoom(zoom);
     crate::video_fullscreen::observe_window_full_screen(s, cx.is_full_screen());
     // Window size for this frame: the root's laid-out rect (rebuilds on
     // resize). Spec size stands in until the first layout lands.
@@ -2466,6 +2503,15 @@ pub fn shell_view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
         if let Some(toast) = opencode_ui::toast::view(s, &pal) {
             root = root.child(toast);
         }
+    }
+    root = root.dir(crate::prefs::ui_direction()).on_spellcheck(
+        s.settings.live.spellcheck,
+        |s: &mut ShellState, on, _| {
+            s.settings.set_spellcheck(on);
+        },
+    );
+    if s.settings.live.pinch_zoom {
+        root = root.on_magnify(|s: &mut ShellState, ev, tx| s.pinch(ev, tx));
     }
     root
 }
@@ -3682,6 +3728,7 @@ fn init_shell() -> ShellState {
     let mut shell = ShellState::default();
     shell.servers.refresh_from_disk();
     shell.settings.live = crate::prefs::load();
+    crate::prefs::apply_language(&shell.settings.live);
     #[cfg(windows)]
     {
         shell.settings.live.start_with_windows = crate::startup::enabled();

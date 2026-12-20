@@ -159,6 +159,9 @@ pub mod voice_web;
 #[cfg(feature = "rune-real")]
 #[path = "voice_ws.rs"]
 pub mod voice_ws;
+#[cfg(feature = "rune-real")]
+#[path = "zoom.rs"]
+pub mod zoom;
 
 /// Rune rev `867889bac9` moved `Runtime` into `rune-runtime`; standalone
 /// `rune::Runtime::new` callers (tests, headless scenes) rely on the `rune`

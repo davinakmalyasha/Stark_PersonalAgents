@@ -144,6 +144,9 @@ mod voice;
 mod voice_audio;
 #[cfg(feature = "rune-real")]
 mod voice_ws;
+#[cfg(feature = "rune-real")]
+#[path = "zoom.rs"]
+mod zoom;
 
 // ---------------------------------------------------------------------------
 // Backend contract (chat command/events/log and the JSON endpoints below).

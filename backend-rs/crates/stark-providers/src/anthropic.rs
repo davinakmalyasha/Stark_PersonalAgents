@@ -1,11 +1,11 @@
 //! Anthropic Messages protocol: request lowering and SSE stream parser.
 //!
 //! Ports upstream `vendor/opencode/packages/ai/src/protocols/anthropic-messages.ts`
-//! for the Stark message/tool surface, including adaptive thinking for
-//! Claude 4.6+ effort models, thinking block binding defaults and signed /
-//! redacted reasoning replay. Cache-breakpoint allocation, explicit thinking
-//! budgets, hosted server tools, compaction blocks and mid-conversation tool
-//! updates are not yet represented by Stark's `ChatMessage` contract.
+//! for the Stark message/tool surface, including adaptive and explicit budgeted
+//! thinking, native provider-option decoding/passthrough, thinking block
+//! binding defaults and signed / redacted reasoning replay. Cache-breakpoint
+//! allocation, hosted server tools, compaction blocks and mid-conversation
+//! tool updates are not yet represented by Stark's `ChatMessage` contract.
 
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
@@ -67,6 +67,8 @@ pub(crate) struct RequestBody<'a> {
     pub temperature: f64,
     pub effort: Option<&'a str>,
     pub max_tokens: u64,
+    /// Resolved upstream model `native` provider options.
+    pub native: Option<&'a Value>,
 }
 
 pub(crate) fn endpoint(config: &ProviderConfig, native: bool) -> String {
@@ -180,16 +182,24 @@ struct ClaudeVersion {
     minor: u32,
 }
 
-static CLAUDE_VERSION: LazyLock<Regex> = LazyLock::new(|| {
+static CLAUDE_VERSION_FAMILY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?:^|[./])claude-(?P<family>[a-z]+)-(?P<major>\d+)(?:[.-](?P<minor>\d{1,2}))?(?:$|[-:@])",
+        r"(?:^|[./])(?:claude-)?(?P<family>opus|sonnet|haiku|fable|mythos)-(?P<major>\d+)(?:[.-](?P<minor>\d{1,2}))?(?:$|[-:@])",
     )
-    .expect("valid claude version regex")
+    .expect("valid claude family version regex")
+});
+static CLAUDE_VERSION_NUMBER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?:^|[./])claude-(?P<major>\d+)(?:[.-](?P<minor>\d{1,2}))?-(?P<family>opus|sonnet|haiku|fable|mythos)(?:$|[-:@])",
+    )
+    .expect("valid claude numbered version regex")
 });
 
 fn claude_version(id: &str) -> Option<ClaudeVersion> {
     let lowered = id.to_lowercase();
-    let captures = CLAUDE_VERSION.captures(&lowered)?;
+    let captures = CLAUDE_VERSION_FAMILY
+        .captures(&lowered)
+        .or_else(|| CLAUDE_VERSION_NUMBER.captures(&lowered))?;
     Some(ClaudeVersion {
         family: captures.name("family")?.as_str().to_string(),
         major: captures.name("major")?.as_str().parse().ok()?,
@@ -228,6 +238,15 @@ fn manual_thinking(version: &ClaudeVersion) -> bool {
 
 fn supports_adaptive_thinking(model_id: &str) -> bool {
     claude_version(model_id).is_some_and(|version| !manual_thinking(&version))
+}
+
+fn manual_thinking_model(model_id: &str) -> bool {
+    claude_version(model_id).is_some_and(|version| manual_thinking(&version))
+}
+
+fn is_opus_4_5(model_id: &str) -> bool {
+    claude_version(model_id)
+        .is_some_and(|version| version.family == "opus" && version.major == 4 && version.minor == 5)
 }
 
 /// Upstream `supportsThinkingBlockBinding`: Claude 5.1 and later add the
@@ -309,6 +328,428 @@ fn lower_reasoning_block(part: &crate::ReasoningPart, config: &ProviderConfig) -
             }
         }
     }
+}
+
+#[derive(Clone, Debug)]
+enum AnthropicThinking {
+    Enabled {
+        budget_tokens: Value,
+        display: Option<String>,
+        block_binding: Option<Value>,
+    },
+    Adaptive {
+        display: Option<String>,
+        block_binding: Option<Value>,
+    },
+    Disabled,
+    BetweenTools,
+}
+
+impl AnthropicThinking {
+    fn is_off(&self) -> bool {
+        matches!(self, Self::Disabled | Self::BetweenTools)
+    }
+
+    fn to_value(&self) -> Value {
+        match self {
+            Self::Enabled {
+                budget_tokens,
+                display,
+                block_binding,
+            } => {
+                let mut object = Map::new();
+                object.insert("type".to_string(), json!("enabled"));
+                object.insert("budget_tokens".to_string(), budget_tokens.clone());
+                if let Some(display) = display {
+                    object.insert("display".to_string(), json!(display));
+                }
+                if let Some(binding) = block_binding {
+                    object.insert("block_binding".to_string(), binding.clone());
+                }
+                Value::Object(object)
+            }
+            Self::Adaptive {
+                display,
+                block_binding,
+            } => {
+                let mut object = Map::new();
+                object.insert("type".to_string(), json!("adaptive"));
+                if let Some(display) = display {
+                    object.insert("display".to_string(), json!(display));
+                }
+                if let Some(binding) = block_binding {
+                    object.insert("block_binding".to_string(), binding.clone());
+                }
+                Value::Object(object)
+            }
+            Self::Disabled => json!({"type": "disabled"}),
+            Self::BetweenTools => json!({"type": "between_tools"}),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct AnthropicNativeOptions {
+    thinking: Option<AnthropicThinking>,
+    effort: Option<String>,
+    output_config: Option<(Option<String>, Option<Value>)>,
+    context_management: Option<Value>,
+    service_tier: Option<String>,
+    speed: Option<String>,
+    metadata: Option<Value>,
+    container: Option<Value>,
+    inference_geo: Option<String>,
+    cache_control: Option<Value>,
+    passthrough: Map<String, Value>,
+}
+
+fn parse_thinking_block_binding(value: &Value) -> Result<Value, ProviderError> {
+    let object = value.as_object().ok_or_else(|| {
+        invalid_request("Anthropic Messages thinking.block_binding must be an object")
+    })?;
+    let mut output = Map::new();
+    if let Some(behavior) = object.get("prefix_mismatch_behavior") {
+        if !behavior.is_string() {
+            return Err(invalid_request(
+                "Anthropic Messages thinking.block_binding.prefix_mismatch_behavior must be a string",
+            ));
+        }
+        output.insert("prefix_mismatch_behavior".to_string(), behavior.clone());
+    }
+    Ok(Value::Object(output))
+}
+
+fn parse_thinking_fields(
+    object: &Map<String, Value>,
+) -> Result<(Option<String>, Option<Value>), ProviderError> {
+    let display = match object.get("display") {
+        None => None,
+        Some(Value::String(display)) => Some(display.clone()),
+        Some(_) => {
+            return Err(invalid_request(
+                "Anthropic Messages thinking.display must be a string",
+            ));
+        }
+    };
+    let block_binding = match object.get("block_binding") {
+        None => None,
+        Some(value) => Some(parse_thinking_block_binding(value)?),
+    };
+    Ok((display, block_binding))
+}
+
+fn parse_thinking(value: &Value) -> Result<AnthropicThinking, ProviderError> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| invalid_request("Anthropic Messages thinking must be an object"))?;
+    let kind = object
+        .get("type")
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid_request("Anthropic Messages thinking.type must be a string"))?;
+    match kind {
+        "enabled" => {
+            let budget_tokens = match (object.get("budgetTokens"), object.get("budget_tokens")) {
+                (Some(Value::Number(number)), _) => Value::Number(number.clone()),
+                (None, Some(Value::Number(number))) => Value::Number(number.clone()),
+                _ => {
+                    return Err(invalid_request(
+                        "Anthropic Messages thinking of type enabled requires a numeric budgetTokens or budget_tokens",
+                    ));
+                }
+            };
+            let (display, block_binding) = parse_thinking_fields(object)?;
+            Ok(AnthropicThinking::Enabled {
+                budget_tokens,
+                display,
+                block_binding,
+            })
+        }
+        "adaptive" => {
+            let (display, block_binding) = parse_thinking_fields(object)?;
+            Ok(AnthropicThinking::Adaptive {
+                display,
+                block_binding,
+            })
+        }
+        "disabled" => Ok(AnthropicThinking::Disabled),
+        "between_tools" => Ok(AnthropicThinking::BetweenTools),
+        other => Err(invalid_request(format!(
+            "Anthropic Messages thinking.type must be enabled, adaptive, disabled or between_tools, got '{other}'"
+        ))),
+    }
+}
+
+fn parse_output_config(value: &Value) -> Result<(Option<String>, Option<Value>), ProviderError> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| invalid_request("Anthropic Messages output_config must be an object"))?;
+    let effort = match object.get("effort") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(effort)) => Some(effort.clone()),
+        Some(_) => {
+            return Err(invalid_request(
+                "Anthropic Messages output_config.effort must be a string or null",
+            ));
+        }
+    };
+    let format = match object.get("format") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(format)) => {
+            if format.get("type").and_then(Value::as_str) != Some("json_schema") {
+                return Err(invalid_request(
+                    "Anthropic Messages output_config.format.type must be json_schema",
+                ));
+            }
+            let schema = format
+                .get("schema")
+                .and_then(Value::as_object)
+                .ok_or_else(|| {
+                    invalid_request(
+                        "Anthropic Messages output_config.format.schema must be an object",
+                    )
+                })?;
+            let mut output = Map::new();
+            output.insert("type".to_string(), json!("json_schema"));
+            output.insert("schema".to_string(), Value::Object(schema.clone()));
+            Some(Value::Object(output))
+        }
+        Some(_) => {
+            return Err(invalid_request(
+                "Anthropic Messages output_config.format must be an object or null",
+            ));
+        }
+    };
+    Ok((effort, format))
+}
+
+fn valid_cache_ttl(value: &str) -> bool {
+    let digits = value.chars().take_while(char::is_ascii_digit).count();
+    digits > 0 && digits < value.len() && matches!(&value[digits..], "ms" | "s" | "m" | "h" | "d")
+}
+
+fn parse_cache_control(value: &Value) -> Result<Value, ProviderError> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| invalid_request("Anthropic Messages cache_control must be an object"))?;
+    if object.get("type").and_then(Value::as_str) != Some("ephemeral") {
+        return Err(invalid_request(
+            "Anthropic Messages cache_control.type must be ephemeral",
+        ));
+    }
+    let mut output = Map::new();
+    output.insert("type".to_string(), json!("ephemeral"));
+    if let Some(ttl) = object.get("ttl") {
+        let Some(ttl) = ttl.as_str().filter(|ttl| valid_cache_ttl(ttl)) else {
+            return Err(invalid_request(
+                "Anthropic Messages cache_control.ttl must be a duration such as 5m or 1h",
+            ));
+        };
+        output.insert("ttl".to_string(), json!(ttl));
+    }
+    Ok(Value::Object(output))
+}
+
+fn parse_metadata(value: &Value) -> Result<Value, ProviderError> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| invalid_request("Anthropic Messages metadata must be an object"))?;
+    let mut output = Map::new();
+    if let Some(user_id) = object.get("user_id") {
+        if !user_id.is_null() && !user_id.is_string() {
+            return Err(invalid_request(
+                "Anthropic Messages metadata.user_id must be a string or null",
+            ));
+        }
+        output.insert("user_id".to_string(), user_id.clone());
+    }
+    Ok(Value::Object(output))
+}
+
+fn parse_container(value: &Value) -> Result<Value, ProviderError> {
+    match value {
+        Value::String(_) => Ok(value.clone()),
+        Value::Object(object) => {
+            let mut output = Map::new();
+            if let Some(id) = object.get("id") {
+                if !id.is_null() && !id.is_string() {
+                    return Err(invalid_request(
+                        "Anthropic Messages container.id must be a string or null",
+                    ));
+                }
+                output.insert("id".to_string(), id.clone());
+            }
+            if let Some(skills) = object.get("skills") {
+                if !skills.is_null()
+                    && !skills
+                        .as_array()
+                        .is_some_and(|items| items.iter().all(Value::is_object))
+                {
+                    return Err(invalid_request(
+                        "Anthropic Messages container.skills must be an array of objects or null",
+                    ));
+                }
+                output.insert("skills".to_string(), skills.clone());
+            }
+            Ok(Value::Object(output))
+        }
+        _ => Err(invalid_request(
+            "Anthropic Messages container must be a string or an object",
+        )),
+    }
+}
+
+fn parse_context_management(value: &Value) -> Result<Value, ProviderError> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| invalid_request("Anthropic Messages contextManagement must be an object"))?;
+    let edits = object
+        .get("edits")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            invalid_request("Anthropic Messages contextManagement.edits must be an array")
+        })?;
+    let mut output_edits = Vec::with_capacity(edits.len());
+    for edit in edits {
+        let edit = edit.as_object().ok_or_else(|| {
+            invalid_request("Anthropic Messages contextManagement edit must be an object")
+        })?;
+        if edit.get("type").and_then(Value::as_str) != Some("compact_20260112") {
+            return Err(invalid_request(
+                "Anthropic Messages contextManagement edit type must be compact_20260112",
+            ));
+        }
+        let mut output = Map::new();
+        output.insert("type".to_string(), json!("compact_20260112"));
+        if let Some(trigger) = edit.get("trigger") {
+            let trigger = trigger.as_object().ok_or_else(|| {
+                invalid_request("Anthropic Messages contextManagement trigger must be an object")
+            })?;
+            let kind = trigger.get("type").and_then(Value::as_str);
+            let amount = trigger
+                .get("value")
+                .and_then(Value::as_u64)
+                .filter(|amount| *amount >= 50_000);
+            if kind != Some("input_tokens") || amount.is_none() {
+                return Err(invalid_request(
+                    "Anthropic Messages contextManagement trigger must be input_tokens with an integer value of at least 50000",
+                ));
+            }
+            let mut output_trigger = Map::new();
+            output_trigger.insert("type".to_string(), json!("input_tokens"));
+            output_trigger.insert("value".to_string(), json!(amount.unwrap_or(0)));
+            output.insert("trigger".to_string(), Value::Object(output_trigger));
+        }
+        if let Some(pause) = edit.get("pauseAfterCompaction") {
+            if !pause.is_boolean() {
+                return Err(invalid_request(
+                    "Anthropic Messages contextManagement pauseAfterCompaction must be a boolean",
+                ));
+            }
+            output.insert("pause_after_compaction".to_string(), pause.clone());
+        }
+        if let Some(instructions) = edit.get("instructions") {
+            if !instructions.is_string() {
+                return Err(invalid_request(
+                    "Anthropic Messages contextManagement instructions must be a string",
+                ));
+            }
+            output.insert("instructions".to_string(), instructions.clone());
+        }
+        output_edits.push(Value::Object(output));
+    }
+    Ok(json!({"edits": output_edits}))
+}
+
+fn parse_native_options(native: Option<&Value>) -> Result<AnthropicNativeOptions, ProviderError> {
+    let mut parsed = AnthropicNativeOptions::default();
+    let Some(native) = native else {
+        return Ok(parsed);
+    };
+    let object = native
+        .as_object()
+        .ok_or_else(|| invalid_request("Anthropic Messages provider options must be an object"))?;
+    const KNOWN: [&str; 14] = [
+        "contextManagement",
+        "thinking",
+        "effort",
+        "service_tier",
+        "serviceTier",
+        "speed",
+        "metadata",
+        "container",
+        "inference_geo",
+        "inferenceGeo",
+        "cache_control",
+        "cacheControl",
+        "output_config",
+        "outputConfig",
+    ];
+    for (key, value) in object {
+        if !KNOWN.contains(&key.as_str()) {
+            parsed.passthrough.insert(key.clone(), value.clone());
+        }
+    }
+    if let Some(thinking) = object.get("thinking") {
+        parsed.thinking = Some(parse_thinking(thinking)?);
+    }
+    if let Some(effort) = object.get("effort") {
+        let Some(effort) = effort.as_str() else {
+            return Err(invalid_request(
+                "Anthropic Messages effort must be a string",
+            ));
+        };
+        parsed.effort = Some(effort.to_string());
+    }
+    if let Some(output_config) = object
+        .get("output_config")
+        .or_else(|| object.get("outputConfig"))
+    {
+        parsed.output_config = Some(parse_output_config(output_config)?);
+    }
+    if let Some(context_management) = object.get("contextManagement") {
+        parsed.context_management = Some(parse_context_management(context_management)?);
+    }
+    if let Some(service_tier) = object
+        .get("service_tier")
+        .or_else(|| object.get("serviceTier"))
+    {
+        let Some(service_tier) = service_tier.as_str() else {
+            return Err(invalid_request(
+                "Anthropic Messages service_tier must be a string",
+            ));
+        };
+        parsed.service_tier = Some(service_tier.to_string());
+    }
+    if let Some(speed) = object.get("speed") {
+        let Some(speed) = speed.as_str() else {
+            return Err(invalid_request("Anthropic Messages speed must be a string"));
+        };
+        parsed.speed = Some(speed.to_string());
+    }
+    if let Some(metadata) = object.get("metadata") {
+        parsed.metadata = Some(parse_metadata(metadata)?);
+    }
+    if let Some(container) = object.get("container") {
+        parsed.container = Some(parse_container(container)?);
+    }
+    let inference = |value: Option<&Value>| -> Result<Option<String>, ProviderError> {
+        match value {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(value)) => Ok(Some(value.clone())),
+            Some(_) => Err(invalid_request(
+                "Anthropic Messages inference_geo must be a string or null",
+            )),
+        }
+    };
+    parsed.inference_geo =
+        inference(object.get("inference_geo"))?.or(inference(object.get("inferenceGeo"))?);
+    if let Some(cache_control) = object
+        .get("cache_control")
+        .or_else(|| object.get("cacheControl"))
+    {
+        parsed.cache_control = Some(parse_cache_control(cache_control)?);
+    }
+    Ok(parsed)
 }
 
 fn invalid_request(message: impl Into<String>) -> ProviderError {
@@ -474,26 +915,98 @@ pub(crate) fn build_body(input: &RequestBody<'_>) -> Result<Value, ProviderError
         })
         .collect();
 
-    let effort = input
+    let options = parse_native_options(input.native)?;
+    let session_effort = input
         .effort
         .map(str::trim)
         .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("inherit"));
-    let mut output_config = None;
-    let mut thinking = None;
-    if let Some(effort) = effort {
-        if supports_adaptive_thinking(model) {
-            output_config = Some(json!({"effort": effort}));
-            let mut value = json!({"type": "adaptive", "display": "summarized"});
-            if supports_thinking_block_binding(model) {
-                value["block_binding"] = json!({"prefix_mismatch_behavior": "drop_block"});
+    let mut effort = options.effort.clone().or_else(|| {
+        options
+            .output_config
+            .as_ref()
+            .and_then(|(effort, _)| effort.clone())
+    });
+    let output_format = options
+        .output_config
+        .as_ref()
+        .and_then(|(_, format)| format.clone());
+    let mut thinking = options.thinking.clone();
+    if thinking.is_none() {
+        if let Some(effort_value) = session_effort {
+            if supports_adaptive_thinking(model) {
+                thinking = Some(AnthropicThinking::Adaptive {
+                    display: Some("summarized".to_string()),
+                    block_binding: None,
+                });
+                if effort.is_none() {
+                    effort = Some(effort_value.to_string());
+                }
+            } else if manual_thinking_model(model) {
+                thinking = Some(AnthropicThinking::Enabled {
+                    budget_tokens: json!(16_000),
+                    display: None,
+                    block_binding: None,
+                });
+                if is_opus_4_5(model) && effort.is_none() {
+                    effort = Some(effort_value.to_string());
+                }
+            } else if supports_effort_updates(model) && effort.is_none() {
+                effort = Some(effort_value.to_string());
             }
-            thinking = Some(value);
-        } else if supports_effort_updates(model) {
-            output_config = Some(json!({"effort": effort}));
+        }
+    } else if thinking.as_ref().is_some_and(|thinking| !thinking.is_off())
+        && effort.is_none()
+        && supports_adaptive_thinking(model)
+        && let Some(effort_value) = session_effort
+    {
+        effort = Some(effort_value.to_string());
+    }
+    if let Some(AnthropicThinking::Enabled { budget_tokens, .. }) = &mut thinking
+        && let Some(budget) = budget_tokens.as_f64()
+    {
+        let max_tokens = input.max_tokens as f64;
+        if budget > max_tokens / 2.0 {
+            let fitted = (max_tokens / 2.0).floor().max(1024.0) as u64;
+            *budget_tokens = json!(fitted);
         }
     }
+    if supports_thinking_block_binding(model)
+        && !thinking.as_ref().is_some_and(AnthropicThinking::is_off)
+    {
+        let thinking = thinking.get_or_insert_with(|| AnthropicThinking::Adaptive {
+            display: None,
+            block_binding: None,
+        });
+        let slot = match thinking {
+            AnthropicThinking::Enabled { block_binding, .. }
+            | AnthropicThinking::Adaptive { block_binding, .. } => block_binding,
+            AnthropicThinking::Disabled | AnthropicThinking::BetweenTools => unreachable!(),
+        };
+        let mut binding = Map::new();
+        binding.insert("prefix_mismatch_behavior".to_string(), json!("drop_block"));
+        if let Some(existing) = slot.take()
+            && let Value::Object(existing) = existing
+        {
+            for (key, value) in existing {
+                binding.insert(key, value);
+            }
+        }
+        *slot = Some(Value::Object(binding));
+    }
+    let output_config = if effort.is_some() || output_format.is_some() {
+        let mut value = Map::new();
+        if let Some(effort) = effort {
+            value.insert("effort".to_string(), json!(effort));
+        }
+        if let Some(format) = output_format {
+            value.insert("format".to_string(), format);
+        }
+        Some(Value::Object(value))
+    } else {
+        None
+    };
 
-    let mut body = Map::new();
+    let mut body = options.passthrough.clone();
     body.insert("model".to_string(), json!(model));
     if !system.is_empty() {
         body.insert("system".to_string(), Value::Array(system));
@@ -506,10 +1019,31 @@ pub(crate) fn build_body(input: &RequestBody<'_>) -> Result<Value, ProviderError
     body.insert("max_tokens".to_string(), json!(input.max_tokens));
     body.insert("temperature".to_string(), json!(input.temperature));
     if let Some(thinking) = thinking {
-        body.insert("thinking".to_string(), thinking);
+        body.insert("thinking".to_string(), thinking.to_value());
     }
     if let Some(output_config) = output_config {
         body.insert("output_config".to_string(), output_config);
+    }
+    if let Some(context_management) = options.context_management {
+        body.insert("context_management".to_string(), context_management);
+    }
+    if let Some(service_tier) = options.service_tier {
+        body.insert("service_tier".to_string(), json!(service_tier));
+    }
+    if let Some(speed) = options.speed {
+        body.insert("speed".to_string(), json!(speed));
+    }
+    if let Some(metadata) = options.metadata {
+        body.insert("metadata".to_string(), metadata);
+    }
+    if let Some(container) = options.container {
+        body.insert("container".to_string(), container);
+    }
+    if let Some(inference_geo) = options.inference_geo {
+        body.insert("inference_geo".to_string(), json!(inference_geo));
+    }
+    if let Some(cache_control) = options.cache_control {
+        body.insert("cache_control".to_string(), cache_control);
     }
     Ok(Value::Object(body))
 }
@@ -1449,6 +1983,7 @@ mod tests {
             temperature: 0.2,
             effort: None,
             max_tokens: DEFAULT_MAX_TOKENS,
+            native: None,
         })
         .unwrap();
         assert_eq!(
@@ -1507,6 +2042,7 @@ mod tests {
             temperature: 0.0,
             effort: None,
             max_tokens: DEFAULT_MAX_TOKENS,
+            native: None,
         })
         .unwrap();
         assert_eq!(
@@ -1535,6 +2071,7 @@ mod tests {
             temperature: 0.2,
             effort: Some("high"),
             max_tokens: DEFAULT_MAX_TOKENS,
+            native: None,
         })
         .unwrap();
         assert_eq!(
@@ -1592,6 +2129,7 @@ mod tests {
             temperature: 0.2,
             effort: None,
             max_tokens: DEFAULT_MAX_TOKENS,
+            native: None,
         })
         .unwrap();
         assert_eq!(
@@ -1757,6 +2295,7 @@ mod tests {
             reasoning_effort: Some("high"),
             max_tokens: None,
             text_verbosity: None,
+            native: None,
         };
         let mut stream = provider
             .stream_chat_for_session(
@@ -1874,6 +2413,7 @@ mod tests {
             temperature: 0.0,
             effort: None,
             max_tokens: DEFAULT_MAX_TOKENS,
+            native: None,
         })
         .unwrap();
         assert_eq!(
@@ -1904,6 +2444,7 @@ mod tests {
             temperature: 0.0,
             effort: None,
             max_tokens: DEFAULT_MAX_TOKENS,
+            native: None,
         })
         .unwrap();
         assert_eq!(
@@ -1926,6 +2467,7 @@ mod tests {
             temperature: 0.0,
             effort: None,
             max_tokens: DEFAULT_MAX_TOKENS,
+            native: None,
         })
         .unwrap();
         assert_eq!(
@@ -1947,6 +2489,7 @@ mod tests {
             temperature: 0.0,
             effort: None,
             max_tokens: DEFAULT_MAX_TOKENS,
+            native: None,
         })
         .unwrap();
         assert_eq!(
@@ -2003,13 +2546,13 @@ mod tests {
 
     #[test]
     fn adaptive_thinking_gates_follow_claude_versions() {
-        for (model, expected) in [
-            ("claude-sonnet-4-6", true),
-            ("claude-opus-4-8", true),
-            ("claude-opus-5", true),
-            ("claude-sonnet-4-5", false),
-            ("claude-3-7-sonnet", false),
-            ("kimi-k2.6", false),
+        for (model, expected_thinking, expected_output) in [
+            ("claude-sonnet-4-6", true, true),
+            ("claude-opus-4-8", true, true),
+            ("claude-opus-5", true, true),
+            ("claude-sonnet-4-5", true, false),
+            ("claude-3-7-sonnet", true, false),
+            ("kimi-k2.6", false, false),
         ] {
             let config = test_config("anthropic", model);
             let body = build_body(&RequestBody {
@@ -2019,14 +2562,308 @@ mod tests {
                 temperature: 0.0,
                 effort: Some("low"),
                 max_tokens: DEFAULT_MAX_TOKENS,
+                native: None,
             })
             .unwrap();
-            assert_eq!(body.get("thinking").is_some(), expected, "{model}: {body}");
             assert_eq!(
-                body.get("output_config").is_some(),
-                expected,
+                body.get("thinking").is_some(),
+                expected_thinking,
                 "{model}: {body}"
             );
+            assert_eq!(
+                body.get("output_config").is_some(),
+                expected_output,
+                "{model}: {body}"
+            );
+        }
+    }
+
+    fn build_with_native(
+        config: &ProviderConfig,
+        native: &Value,
+        max_tokens: u64,
+    ) -> Result<Value, ProviderError> {
+        build_body(&RequestBody {
+            config,
+            messages: &[ChatMessage::user("hi")],
+            tools: &[],
+            temperature: 0.0,
+            effort: None,
+            max_tokens,
+            native: Some(native),
+        })
+    }
+
+    #[test]
+    fn native_thinking_settings_match_upstream_lowering() {
+        let config = test_config("anthropic", "claude-sonnet-4-5");
+        let enabled = build_with_native(
+            &config,
+            &json!({"thinking": {"type": "enabled", "budgetTokens": 1024}}),
+            4096,
+        )
+        .unwrap();
+        assert_eq!(
+            enabled["thinking"],
+            json!({"type": "enabled", "budget_tokens": 1024})
+        );
+        let legacy = build_with_native(
+            &config,
+            &json!({"thinking": {"type": "enabled", "budget_tokens": 2048}}),
+            4096,
+        )
+        .unwrap();
+        assert_eq!(
+            legacy["thinking"],
+            json!({"type": "enabled", "budget_tokens": 2048})
+        );
+        let disabled =
+            build_with_native(&config, &json!({"thinking": {"type": "disabled"}}), 4096).unwrap();
+        assert_eq!(disabled["thinking"], json!({"type": "disabled"}));
+
+        let budget = |max_tokens: u64| {
+            build_with_native(
+                &config,
+                &json!({"thinking": {"type": "enabled", "budgetTokens": 31_999}}),
+                max_tokens,
+            )
+            .unwrap()["thinking"]["budget_tokens"]
+                .clone()
+        };
+        assert_eq!(budget(64_000), json!(31_999));
+        assert_eq!(budget(20_000), json!(10_000));
+        assert_eq!(budget(1_500), json!(1_024));
+
+        let error = build_with_native(&config, &json!({"thinking": {"type": "enabled"}}), 4096)
+            .unwrap_err();
+        assert!(error.to_string().contains("budgetTokens"), "{error}");
+
+        for malformed in [
+            json!({"service_tier": 1}),
+            json!({"metadata": {"user_id": 42}}),
+            json!({"cache_control": {"type": "ephemeral", "ttl": "future-ttl"}}),
+            json!({"output_config": {"format": {"type": "text"}}}),
+            json!({"thinking": {"type": "automatic"}}),
+        ] {
+            assert!(
+                build_with_native(&config, &malformed, 4096).is_err(),
+                "expected malformed options to fail: {malformed}"
+            );
+        }
+    }
+
+    #[test]
+    fn native_anthropic_options_lower_and_pass_through_like_upstream() {
+        let config = test_config("anthropic", "claude-sonnet-4-6");
+        let adaptive = build_with_native(
+            &config,
+            &json!({
+                "thinking": {"type": "adaptive", "display": "summarized"},
+                "effort": "low"
+            }),
+            DEFAULT_MAX_TOKENS,
+        )
+        .unwrap();
+        assert_eq!(
+            adaptive["thinking"],
+            json!({"type": "adaptive", "display": "summarized"})
+        );
+        assert_eq!(adaptive["output_config"], json!({"effort": "low"}));
+
+        let future = build_with_native(
+            &config,
+            &json!({
+                "thinking": {"type": "adaptive", "display": "future-display"},
+                "service_tier": "future-tier"
+            }),
+            DEFAULT_MAX_TOKENS,
+        )
+        .unwrap();
+        assert_eq!(future["thinking"]["display"], json!("future-display"));
+        assert_eq!(future["service_tier"], json!("future-tier"));
+
+        let snake = build_with_native(
+            &config,
+            &json!({
+                "service_tier": "auto",
+                "metadata": {"user_id": "user_1"},
+                "container": {"id": "container_1"},
+                "inference_geo": "us",
+                "cache_control": {"type": "ephemeral", "ttl": "1h"},
+                "output_config": {
+                    "format": {"type": "json_schema", "schema": {"type": "object"}}
+                },
+                "custom_option": {"nested": true}
+            }),
+            DEFAULT_MAX_TOKENS,
+        )
+        .unwrap();
+        assert_eq!(snake["service_tier"], json!("auto"));
+        assert_eq!(snake["metadata"], json!({"user_id": "user_1"}));
+        assert_eq!(snake["container"], json!({"id": "container_1"}));
+        assert_eq!(snake["inference_geo"], json!("us"));
+        assert_eq!(
+            snake["cache_control"],
+            json!({"type": "ephemeral", "ttl": "1h"})
+        );
+        assert_eq!(
+            snake["output_config"],
+            json!({"format": {"type": "json_schema", "schema": {"type": "object"}}})
+        );
+        assert_eq!(snake["custom_option"], json!({"nested": true}));
+
+        let camel = build_with_native(
+            &config,
+            &json!({
+                "serviceTier": "standard_only",
+                "container": "container_2",
+                "inferenceGeo": "eu",
+                "cacheControl": {"type": "ephemeral"},
+                "outputConfig": {"effort": "low"}
+            }),
+            DEFAULT_MAX_TOKENS,
+        )
+        .unwrap();
+        assert_eq!(camel["service_tier"], json!("standard_only"));
+        assert_eq!(camel["container"], json!("container_2"));
+        assert_eq!(camel["inference_geo"], json!("eu"));
+        assert_eq!(camel["cache_control"], json!({"type": "ephemeral"}));
+        assert_eq!(camel["output_config"], json!({"effort": "low"}));
+
+        let managed = build_with_native(
+            &config,
+            &json!({
+                "contextManagement": {
+                    "edits": [{
+                        "type": "compact_20260112",
+                        "trigger": {"type": "input_tokens", "value": 50000},
+                        "pauseAfterCompaction": true,
+                        "instructions": "keep decisions"
+                    }]
+                }
+            }),
+            DEFAULT_MAX_TOKENS,
+        )
+        .unwrap();
+        assert_eq!(
+            managed["context_management"],
+            json!({
+                "edits": [{
+                    "type": "compact_20260112",
+                    "trigger": {"type": "input_tokens", "value": 50000},
+                    "pause_after_compaction": true,
+                    "instructions": "keep decisions"
+                }]
+            })
+        );
+        let headers = headers(&config, &managed, true, None);
+        assert!(
+            headers
+                .iter()
+                .any(|(name, value)| *name == "anthropic-beta"
+                    && value.contains("compact-2026-01-12")),
+            "{headers:?}"
+        );
+    }
+
+    #[test]
+    fn thinking_block_binding_defaults_follow_claude_versions() {
+        let config = test_config("anthropic", "claude-opus-5-1");
+        let body = build_with_native(&config, &json!({}), DEFAULT_MAX_TOKENS).unwrap();
+        assert_eq!(
+            body["thinking"],
+            json!({
+                "type": "adaptive",
+                "block_binding": {"prefix_mismatch_behavior": "drop_block"}
+            })
+        );
+        let beta = headers(&config, &body, true, None)
+            .into_iter()
+            .find(|(name, _)| *name == "anthropic-beta")
+            .map(|(_, value)| value);
+        assert_eq!(
+            beta.as_deref(),
+            Some("interleaved-thinking-2025-05-14,thinking-binding-controls-2026-08-01")
+        );
+
+        let disabled = build_with_native(
+            &config,
+            &json!({"thinking": {"type": "disabled"}}),
+            DEFAULT_MAX_TOKENS,
+        )
+        .unwrap();
+        assert_eq!(disabled["thinking"], json!({"type": "disabled"}));
+        assert_eq!(
+            headers(&config, &disabled, true, None)
+                .into_iter()
+                .find(|(name, _)| *name == "anthropic-beta")
+                .map(|(_, value)| value)
+                .as_deref(),
+            Some("interleaved-thinking-2025-05-14")
+        );
+
+        let custom = build_with_native(
+            &config,
+            &json!({"thinking": {
+                "type": "adaptive",
+                "block_binding": {"prefix_mismatch_behavior": "error"}
+            }}),
+            DEFAULT_MAX_TOKENS,
+        )
+        .unwrap();
+        assert_eq!(
+            custom["thinking"]["block_binding"],
+            json!({"prefix_mismatch_behavior": "error"})
+        );
+
+        let budgeted = build_with_native(
+            &config,
+            &json!({"thinking": {"type": "enabled", "budgetTokens": 2048}}),
+            DEFAULT_MAX_TOKENS,
+        )
+        .unwrap();
+        assert_eq!(
+            budgeted["thinking"],
+            json!({
+                "type": "enabled",
+                "budget_tokens": 2048,
+                "block_binding": {"prefix_mismatch_behavior": "drop_block"}
+            })
+        );
+    }
+
+    #[test]
+    fn manual_claude_models_use_budgeted_thinking() {
+        for (model, expect_effort) in [
+            ("claude-sonnet-4-5", false),
+            ("claude-3-7-sonnet", false),
+            ("claude-sonnet-3-7", false),
+            ("claude-opus-4-5", true),
+        ] {
+            let config = test_config("anthropic", model);
+            let body = build_body(&RequestBody {
+                config: &config,
+                messages: &[ChatMessage::user("hi")],
+                tools: &[],
+                temperature: 0.0,
+                effort: Some("high"),
+                max_tokens: DEFAULT_MAX_TOKENS,
+                native: None,
+            })
+            .unwrap();
+            assert_eq!(
+                body["thinking"],
+                json!({"type": "enabled", "budget_tokens": 16_000}),
+                "{model}: {body}"
+            );
+            assert_eq!(
+                body.get("output_config").is_some(),
+                expect_effort,
+                "{model}: {body}"
+            );
+            if expect_effort {
+                assert_eq!(body["output_config"], json!({"effort": "high"}));
+            }
         }
     }
 }

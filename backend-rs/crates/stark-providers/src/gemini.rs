@@ -968,6 +968,7 @@ mod tests {
             reasoning_effort: Some("high"),
             max_tokens: None,
             text_verbosity: Some("low"),
+            native: None,
         };
         let mut stream = provider
             .stream_chat_for_session(

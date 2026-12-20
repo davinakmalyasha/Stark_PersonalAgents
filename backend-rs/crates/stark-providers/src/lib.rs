@@ -1339,6 +1339,10 @@ pub struct ProviderSession<'a> {
     /// plugin. Sent as top-level `verbosity` on the chat-completions
     /// protocol Stark speaks.
     pub text_verbosity: Option<&'a str>,
+    /// Resolved upstream model `native` provider options (model + variant
+    /// settings). Protocols consume the keys they type and pass the rest
+    /// through the same way upstream `Protocol.withNative` does.
+    pub native: Option<&'a Value>,
 }
 
 fn mime_extension(mime: &str) -> &'static str {
@@ -2757,6 +2761,7 @@ impl Provider {
                     temperature,
                     effort: session.and_then(|session| session.reasoning_effort),
                     max_tokens: max_output.unwrap_or(anthropic::DEFAULT_MAX_TOKENS),
+                    native: session.and_then(|session| session.native),
                 };
                 let body = anthropic::build_body(&input)?;
                 if input.max_tokens > max_output.unwrap_or(0) {
@@ -3584,6 +3589,7 @@ mod tests {
                 reasoning_effort: None,
                 max_tokens: None,
                 text_verbosity: None,
+                native: None,
             }),
         );
         assert!(headers.contains(&("x-opencode-session", "chat-parent".to_string())));
@@ -3604,6 +3610,7 @@ mod tests {
                     reasoning_effort: None,
                     max_tokens: None,
                     text_verbosity: None,
+                    native: None,
                 })
             )
             .is_empty()

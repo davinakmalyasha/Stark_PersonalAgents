@@ -974,6 +974,7 @@ async fn stream_summary(
         reasoning_effort: None,
         max_tokens,
         text_verbosity,
+        native: None,
     };
     let mut stream = match effective
         .stream_chat_for_session(messages, tools, 0.0, session)

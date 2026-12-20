@@ -835,6 +835,7 @@ async fn title_attempt(
                 reasoning_effort: None,
                 max_tokens: None,
                 text_verbosity: None,
+                native: None,
             },
         )
         .await
@@ -2687,13 +2688,20 @@ async fn run_agent_inner(
         internal_prompt.then_some(prompt.as_str()),
     );
     let affinity = ctx.affinity().await;
-    // Verbosity plugin: one resolution per run (the hook is
-    // deterministic per model/agent), applied to every request.
-    let text_verbosity: Option<String> = {
-        let parts = plugins::parse_model_ref(&ctx.model);
-        let info = plugins::resolve_model_info(ctx.store.harness_root(), &parts);
-        plugins::verbosity_for(&info).map(str::to_string)
+    // Verbosity plugin and model native provider options: one resolution per
+    // run (deterministic per model/agent), applied to every request.
+    let model_info = {
+        let mut parts = plugins::parse_model_ref(&ctx.model);
+        if parts.provider_id.is_empty() {
+            let mode = ctx.provider.config().mode.trim();
+            if !mode.is_empty() {
+                parts.provider_id = mode.to_string();
+            }
+        }
+        plugins::resolve_model_info(ctx.store.harness_root(), &parts)
     };
+    let text_verbosity: Option<String> = plugins::verbosity_for(&model_info).map(str::to_string);
+    let native_options = model_info.native_options.clone();
     // Goal plugin startup sweep: pause goals an earlier process left
     // active (idempotent; only writes on boot mismatch).
     plugins::goal_boot_sweep(&ctx.store).await;
@@ -3248,6 +3256,7 @@ async fn run_agent_inner(
                             reasoning_effort: ctx.thinking(),
                             max_tokens: None,
                             text_verbosity: text_verbosity.as_deref(),
+                            native: native_options.as_ref(),
                         },
                     )
                     .await
@@ -8745,6 +8754,114 @@ return await tools.read({ file_path: "a.txt" })"#;
     }
 
     #[tokio::test]
+    async fn anthropic_native_variant_thinking_lowers_through_run_agent() {
+        use stark_providers::ProviderProtocol;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let state = ReplayCaptureState {
+            counter: Arc::new(AtomicUsize::new(0)),
+            requests: Arc::new(Mutex::new(Vec::new())),
+        };
+        let app = Router::new()
+            .route("/messages", post(mock_anthropic_reasoning_provider))
+            .with_state(state.clone());
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().join(".deep_agents").join("config");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let providers = json!({
+            "version": 1,
+            "active": "claude",
+            "providers": {
+                "claude": {
+                    "kind": "anthropic",
+                    "label": "Claude",
+                    "base_url": format!("http://{address}"),
+                    "key_env": "STARK_TEST_CLAUDE_KEY",
+                    "default_model": "claude-opus-5",
+                    "models": {
+                        "claude-opus-5": {
+                            "id": "claude-opus-5",
+                            "settings": {"thinking": {"type": "adaptive"}},
+                            "variants": [{
+                                "id": "fast",
+                                "settings": {"thinking": {"type": "enabled", "budgetTokens": 2048}}
+                            }]
+                        }
+                    }
+                }
+            }
+        });
+        std::fs::write(
+            config_dir.join("providers.json"),
+            serde_json::to_string_pretty(&providers).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("a.txt"), "hello").unwrap();
+        let store = ChatStore::open(dir.path()).await.unwrap();
+        let provider = Provider::new(ProviderConfig {
+            mode: "claude".to_string(),
+            base_url: format!("http://{address}"),
+            api_key: "test".to_string(),
+            model: "claude-opus-5".to_string(),
+        })
+        .unwrap()
+        .with_protocol(ProviderProtocol::AnthropicMessages);
+        let (tx, _) = broadcast::channel(512);
+        let ctx = RunContext {
+            group: None,
+            chat_id: "anthropic-native-variant-chat".to_string(),
+            workspace_id: "ws-harness".to_string(),
+            workspace: dir.path().to_path_buf(),
+            role: Some("General".to_string()),
+            scope: "general".to_string(),
+            depth: 0,
+            file_access: crate::FileAccess::Read,
+            model: "claude-opus-5#fast".to_string(),
+            temperature: 0.0,
+            images: Vec::new(),
+            provider,
+            store,
+            questions: Arc::new(QuestionBroker::new()),
+            tx,
+            latest: Arc::new(Mutex::new(None)),
+            steering: Arc::new(Mutex::new(VecDeque::new())),
+            follow_up: Arc::new(Mutex::new(VecDeque::new())),
+            checkpoint: None,
+            cancel: CancellationToken::new(),
+            config: None,
+            on_job_done: None,
+            permission_asker: None,
+            message_id: None,
+            tool_call_id: None,
+        };
+        run_agent(ctx, "read a.txt".to_string()).await.unwrap();
+
+        let requests = state.requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        for (index, request) in requests.iter().enumerate() {
+            assert_eq!(
+                request["thinking"],
+                json!({"type": "enabled", "budget_tokens": 2048}),
+                "request {index}: {request}"
+            );
+        }
+        assert_eq!(
+            requests[1]["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|message| message["role"] == "assistant")
+                .unwrap()["content"][0],
+            json!({"type": "thinking", "thinking": "plan", "signature": "sig_1"})
+        );
+    }
+
+    #[tokio::test]
     async fn anthropic_reasoning_signatures_replay_across_tool_steps() {
         use stark_providers::ProviderProtocol;
 
@@ -12289,6 +12406,7 @@ return await tools.read({ file_path: "a.txt" })"#;
                     reasoning_effort: None,
                     max_tokens: None,
                     text_verbosity: None,
+                    native: None,
                 },
             )
             .await
@@ -12334,6 +12452,7 @@ return await tools.read({ file_path: "a.txt" })"#;
                     reasoning_effort: None,
                     max_tokens: None,
                     text_verbosity: None,
+                    native: None,
                 },
             )
             .await

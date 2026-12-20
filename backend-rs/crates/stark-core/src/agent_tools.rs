@@ -1705,6 +1705,7 @@ async fn llm_call(ctx: &RunContext, input: &Value) -> Result<Value, String> {
         reasoning_effort: None,
         max_tokens: None,
         text_verbosity: None,
+        native: None,
     };
     let messages = vec![
         stark_providers::ChatMessage::system(system),

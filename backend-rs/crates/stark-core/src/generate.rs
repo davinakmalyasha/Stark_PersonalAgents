@@ -745,6 +745,7 @@ pub async fn decisions(
         reasoning_effort: None,
         max_tokens: None,
         text_verbosity: None,
+        native: None,
     };
     let completion = provider
         .complete_text_for_session(
@@ -941,6 +942,7 @@ pub async fn text(
         reasoning_effort: None,
         max_tokens: None,
         text_verbosity: None,
+        native: None,
     };
     let completion = provider
         .complete_text_for_session(&[ChatMessage::user(prompt.to_string())], 0.0, session)

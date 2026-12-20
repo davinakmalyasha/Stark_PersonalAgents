@@ -10673,6 +10673,7 @@ async fn session_generate_handler(
         reasoning_effort: None,
         max_tokens: None,
         text_verbosity: None,
+        native: None,
     };
     let completion = match provider
         .complete_text_for_session(&messages, 0.0, session)

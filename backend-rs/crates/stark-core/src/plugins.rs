@@ -34,7 +34,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use stark_providers::{ChatMessage, ProviderSession};
 use stark_store::ChatStore;
 
@@ -83,6 +83,86 @@ pub struct ModelInfoLite {
     pub variant_text_verbosity: Option<String>,
     pub cache_ttl: Option<String>,
     pub cache_warming: Option<Value>,
+    /// Upstream `model.options.native` resolved from model + variant settings.
+    pub native_options: Option<Value>,
+}
+
+/// Provider connection settings that live on provider config rather than in
+/// the flat `native` provider options (upstream `Provider.modelSettings` +
+/// the provider package bind destructuring).
+const PROVIDER_ONLY_SETTINGS: &[&str] = &[
+    // Provider.Settings fields OpenCode reads itself (`Provider.nativeSettings`).
+    "timeout",
+    "headerTimeout",
+    "chunkTimeout",
+    "compaction",
+    "cache",
+    "transport",
+    "encoding",
+    "tls",
+    // Connection/package keys destructured before `model.options.native`.
+    "apiKey",
+    "baseURL",
+    "headers",
+    "body",
+    "native",
+    "providerOptions",
+    "authToken",
+    "extraBody",
+    // AI SDK-only settings dropped before loading a native package.
+    "logitBias",
+    "systemMessageMode",
+    "forceReasoning",
+    "sendReasoning",
+    "structuredOutputMode",
+    "toolStreaming",
+    "threshold",
+    "retrievalConfig",
+    "searchParameters",
+    "includeUsage",
+    "name",
+    "strictJsonSchema",
+    "structuredOutputs",
+    "supportsStructuredOutputs",
+];
+
+fn settings_object(settings: Option<&Value>, omit_cache: bool) -> Option<Map<String, Value>> {
+    let object = settings?.as_object()?;
+    let mut filtered = Map::new();
+    for (key, value) in object {
+        if PROVIDER_ONLY_SETTINGS.contains(&key.as_str()) {
+            continue;
+        }
+        if omit_cache && key == "cache" {
+            continue;
+        }
+        filtered.insert(key.clone(), value.clone());
+    }
+    Some(filtered)
+}
+
+fn merge_native_objects(base: &mut Map<String, Value>, overlay: &Map<String, Value>) {
+    for (key, right) in overlay {
+        match (base.get_mut(key), right) {
+            (Some(Value::Object(left)), Value::Object(right_object)) => {
+                merge_native_objects(left, right_object);
+            }
+            _ => {
+                base.insert(key.clone(), right.clone());
+            }
+        }
+    }
+}
+
+fn model_native_options(model: &stark_config::ModelSpec, variant: Option<&str>) -> Option<Value> {
+    let mut merged = settings_object(model.settings.as_ref(), false).unwrap_or_default();
+    if let Some(variant) = variant
+        && let Some(spec) = model.variants.iter().find(|item| item.id == variant)
+        && let Some(overlay) = settings_object(spec.settings.as_ref(), true)
+    {
+        merge_native_objects(&mut merged, &overlay);
+    }
+    (!merged.is_empty()).then_some(Value::Object(merged))
 }
 
 fn settings_text_verbosity(settings: Option<&Value>) -> Option<String> {
@@ -122,6 +202,7 @@ pub fn resolve_model_info(harness_root: &Path, parts: &ModelRefParts) -> ModelIn
                         .and_then(Value::as_str)
                         .map(str::to_string),
                     cache_warming: cache.and_then(|value| value.get("warming")).cloned(),
+                    native_options: model_native_options(model, parts.variant.as_deref()),
                 };
             }
         }
@@ -1268,6 +1349,7 @@ async fn goal_judge_attempt(
         reasoning_effort: ctx.thinking(),
         max_tokens: None,
         text_verbosity: verbosity_for(&info),
+        native: info.native_options.as_ref(),
     };
     match ctx
         .provider
@@ -1979,6 +2061,7 @@ pub async fn warming_on_request(ctx: &RunContext, last_user_text: Option<&str>) 
                 reasoning_effort: thinking.as_deref(),
                 max_tokens: None,
                 text_verbosity: verbosity.as_deref(),
+                native: None,
             };
             let messages = vec![ChatMessage::user(prompt.clone())];
             if provider
@@ -2603,6 +2686,81 @@ mod tests {
         assert_eq!(verbosity_for(&set), None);
         // Unknown package: no detection.
         assert_eq!(verbosity_for(&info("openai-compatible", "gpt-5")), None);
+    }
+
+    #[test]
+    fn model_native_options_merge_variant_settings_like_upstream() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().join(".deep_agents").join("config");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let providers = json!({
+            "version": 1,
+            "active": "anthropic",
+            "providers": {
+                "anthropic": {
+                    "kind": "anthropic",
+                    "label": "Anthropic",
+                    "base_url": "https://api.anthropic.com/v1",
+                    "key_env": "ANTHROPIC_API_KEY",
+                    "default_model": "claude-sonnet-4-5",
+                    "models": {
+                        "claude-sonnet-4-5": {
+                            "id": "claude-sonnet-4-5",
+                            "settings": {
+                                "thinking": {"type": "adaptive", "display": "summarized"},
+                                "cache": {"ttl": "1h"},
+                                "timeout": 30,
+                                "baseURL": "https://ignored.example",
+                                "apiKey": "secret",
+                                "textVerbosity": "high"
+                            },
+                            "variants": [{
+                                "id": "fast",
+                                "settings": {
+                                    "thinking": {"type": "enabled", "budgetTokens": 2048},
+                                    "effort": "low",
+                                    "cache": {"ttl": "5m"},
+                                    "chunkTimeout": 10
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        });
+        std::fs::write(
+            config_dir.join("providers.json"),
+            serde_json::to_string_pretty(&providers).unwrap(),
+        )
+        .unwrap();
+        let base = ModelRefParts {
+            provider_id: "anthropic".to_string(),
+            id: "claude-sonnet-4-5".to_string(),
+            variant: None,
+        };
+        let info = resolve_model_info(dir.path(), &base);
+        assert_eq!(
+            info.native_options,
+            Some(json!({
+                "thinking": {"type": "adaptive", "display": "summarized"},
+                "textVerbosity": "high"
+            }))
+        );
+        let info = resolve_model_info(
+            dir.path(),
+            &ModelRefParts {
+                variant: Some("fast".to_string()),
+                ..base
+            },
+        );
+        assert_eq!(
+            info.native_options,
+            Some(json!({
+                "thinking": {"type": "enabled", "display": "summarized", "budgetTokens": 2048},
+                "effort": "low",
+                "textVerbosity": "high"
+            }))
+        );
     }
 
     #[test]

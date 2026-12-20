@@ -248,8 +248,15 @@ A provider entry's `kind` selects its wire protocol: `openai-compatible`
 HTTP+SSE Anthropic Messages; `openai-responses` (or `responses`) speaks the
 OpenAI Responses API at `/responses`. Anthropic lowering follows upstream request
 shapes (system blocks, tool_use/tool_result lowering, media blocks, adaptive
-thinking and block-binding defaults for Claude 4.6+ effort models, and
-`output_config` effort; default `max_tokens` 32000), and its stream parser maps
+thinking for Claude 4.6+ effort models, explicit budgeted thinking for Claude
+3.7/4.x models and native `thinking` options with budget fitting to half
+`max_tokens`, block-binding defaults for Claude 5.1+, and `output_config`
+effort; default `max_tokens` 32000). Model and selected-variant `settings`
+from `providers.json` resolve to each request's `native` provider options;
+Anthropic decodes its typed options (`thinking`, `effort`, `output_config`,
+`contextManagement`, cache/metadata/container/service-tier/speed/geo) and
+passes unknown native keys through at the top level as upstream `withNative`
+does. Its stream parser maps
 text/thinking/tool deltas, merged usage, signatures/redacted thinking, error
 frames, and stop reasons into Stark's canonical provider events. Responses
 lowering uses developer messages for system text,

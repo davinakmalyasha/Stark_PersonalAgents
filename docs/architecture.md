@@ -326,8 +326,12 @@ resolve from model native settings (`auth`, `region`, `profile`,
 `AWS_SESSION_TOKEN`, `AWS_REGION`/`AWS_DEFAULT_REGION`, and the shared
 credentials file; base URL `${AWS_REGION}` placeholders and the default
 regional endpoint resolve from the same region. Automatic `cachePoint`
-markers follow the model-id capability policy with optional TTL; explicit
-cache hints/declared target opt-ins, `toolChoice`, S3 media, and
+markers follow the model-id capability policy with optional TTL. Generation
+options and `toolChoice` lower from model native settings (`topP` and
+`stopSequences` in `inferenceConfig`, `top_k` in
+`additionalModelRequestFields`, and Converse `toolConfig.toolChoice` with
+`none` omitting the choice while keeping tools). Explicit cache
+hints/declared target opt-ins, S3 media, and
 web-identity/SSO/container/IMDS credential providers remain unrepresented.
 Unknown kinds are reported as config issues and fall back to OpenAI Chat.
 

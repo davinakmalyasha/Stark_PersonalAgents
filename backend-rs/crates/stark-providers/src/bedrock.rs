@@ -13,13 +13,13 @@
 //!   model `native` settings and falls back to the environment/shared
 //!   credentials file. Web-identity, container, instance-metadata and SSO
 //!   credential providers are not implemented.
-//! - Stark's `ChatMessage` carries no explicit cache hints or `toolChoice`, so
-//!   manual `CacheHint`s (including opaque inference-profile ARNs opting in
-//!   through declared targets) and `toolConfig.toolChoice` are omitted; the
-//!   automatic cache policy still emits `cachePoint` markers for matching
-//!   Claude model ids. `topP`, `topK` and `stopSequences` are not represented
-//!   by `ProviderSession`. `ImagePart` carries no separate MIME/filename pair,
-//!   so S3 audio/video references and per-tool-result error status are not
+//! - Stark's `ChatMessage` carries no explicit cache hints, so manual
+//!   `CacheHint`s (including opaque inference-profile ARNs opting in through
+//!   declared targets) are omitted; the automatic cache policy still emits
+//!   `cachePoint` markers for matching Claude model ids. Request generation
+//!   fields (`topP`, `topK`, `stop`) and `toolChoice` lower from model native
+//!   settings. `ImagePart` carries no separate MIME/filename pair, so S3
+//!   audio/video references and per-tool-result error status are not
 //!   represented.
 //! - `ProviderEvent` has no `tool-input-error` event; malformed/partial tool
 //!   input still finalizes with its raw JSON text and the core tool parser
@@ -572,6 +572,12 @@ struct ParsedOptions {
     output_format: Option<ParsedOutputFormat>,
     guardrail: Option<Value>,
     request_metadata: Option<Value>,
+    top_p: Option<f64>,
+    top_k: Option<Value>,
+    stop: Vec<String>,
+    /// `None` = unset, `Some(None)` = explicit `none` (omit the choice),
+    /// `Some(Some(value))` = Converse `toolChoice` object.
+    tool_choice: Option<Option<Value>>,
     extra_fields: Map<String, Value>,
 }
 
@@ -707,6 +713,34 @@ fn parse_request_metadata(value: &Value) -> Result<Value, ProviderError> {
     Ok(Value::Object(object.clone()))
 }
 
+fn parse_tool_choice(value: &Value) -> Result<Option<Value>, ProviderError> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| invalid_request("Bedrock Converse toolChoice must be an object"))?;
+    let kind = object
+        .get("type")
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid_request("Bedrock Converse toolChoice.type must be a string"))?;
+    match kind {
+        "auto" => Ok(Some(json!({"auto": {}}))),
+        "none" => Ok(None),
+        "required" => Ok(Some(json!({"any": {}}))),
+        "tool" => {
+            let name = object
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|name| !name.is_empty())
+                .ok_or_else(|| {
+                    invalid_request("Bedrock Converse toolChoice.name must be a string")
+                })?;
+            Ok(Some(json!({"tool": {"name": name}})))
+        }
+        other => Err(invalid_request(format!(
+            "Bedrock Converse toolChoice.type must be auto, none, required or tool, got '{other}'"
+        ))),
+    }
+}
+
 fn parse_native_options(native: Option<&Value>) -> Result<ParsedOptions, ProviderError> {
     let mut parsed = ParsedOptions::default();
     let Some(native) = native else {
@@ -715,7 +749,7 @@ fn parse_native_options(native: Option<&Value>) -> Result<ParsedOptions, Provide
     let object = native
         .as_object()
         .ok_or_else(|| invalid_request("Bedrock Converse provider options must be an object"))?;
-    const KNOWN: [&str; 10] = [
+    const KNOWN: [&str; 14] = [
         "thinking",
         "effort",
         "serviceTier",
@@ -726,6 +760,10 @@ fn parse_native_options(native: Option<&Value>) -> Result<ParsedOptions, Provide
         "region",
         "profile",
         "credentials",
+        "topP",
+        "topK",
+        "stop",
+        "toolChoice",
     ];
     for (key, value) in object {
         if !KNOWN.contains(&key.as_str()) {
@@ -757,6 +795,38 @@ fn parse_native_options(native: Option<&Value>) -> Result<ParsedOptions, Provide
     }
     if let Some(request_metadata) = object.get("requestMetadata") {
         parsed.request_metadata = Some(parse_request_metadata(request_metadata)?);
+    }
+    if let Some(top_p) = object.get("topP") {
+        let Some(value) = top_p.as_f64() else {
+            return Err(invalid_request("Bedrock Converse topP must be a number"));
+        };
+        parsed.top_p = Some(value);
+    }
+    if let Some(top_k) = object.get("topK") {
+        if !top_k.is_number() {
+            return Err(invalid_request("Bedrock Converse topK must be a number"));
+        }
+        parsed.top_k = Some(top_k.clone());
+    }
+    if let Some(stop) = object.get("stop") {
+        let Some(items) = stop.as_array() else {
+            return Err(invalid_request(
+                "Bedrock Converse stop must be an array of strings",
+            ));
+        };
+        let mut sequences = Vec::with_capacity(items.len());
+        for item in items {
+            let Some(sequence) = item.as_str() else {
+                return Err(invalid_request(
+                    "Bedrock Converse stop must be an array of strings",
+                ));
+            };
+            sequences.push(sequence.to_string());
+        }
+        parsed.stop = sequences;
+    }
+    if let Some(tool_choice) = object.get("toolChoice") {
+        parsed.tool_choice = Some(parse_tool_choice(tool_choice)?);
     }
     Ok(parsed)
 }
@@ -1310,6 +1380,9 @@ pub(crate) fn build_body(input: &RequestBody<'_>) -> Result<Value, ProviderError
         .is_some_and(|fields| fields.contains_key("block_binding"));
 
     let mut additional = options.extra_fields.clone();
+    if let Some(top_k) = &options.top_k {
+        additional.insert("top_k".to_string(), top_k.clone());
+    }
     if let Some(thinking) = &thinking {
         additional.insert("thinking".to_string(), Value::Object(thinking.clone()));
     }
@@ -1354,7 +1427,16 @@ pub(crate) fn build_body(input: &RequestBody<'_>) -> Result<Value, ProviderError
         {
             tools.push(marker);
         }
-        (!tools.is_empty()).then_some(json!({"tools": tools}))
+        if tools.is_empty() {
+            None
+        } else {
+            let mut config = Map::new();
+            config.insert("tools".to_string(), Value::Array(tools));
+            if let Some(Some(choice)) = &options.tool_choice {
+                config.insert("toolChoice".to_string(), choice.clone());
+            }
+            Some(Value::Object(config))
+        }
     };
 
     let keep_tool_images_inline =
@@ -1621,6 +1703,17 @@ pub(crate) fn build_body(input: &RequestBody<'_>) -> Result<Value, ProviderError
             json!(input.temperature)
         };
     inference.insert("temperature".to_string(), temperature);
+    if let Some(top_p) = options.top_p {
+        let top_p = if top_p.fract() == 0.0 && top_p.abs() <= 9_007_199_254_740_992.0 {
+            json!(top_p as i64)
+        } else {
+            json!(top_p)
+        };
+        inference.insert("topP".to_string(), top_p);
+    }
+    if !options.stop.is_empty() {
+        inference.insert("stopSequences".to_string(), json!(options.stop));
+    }
     body.insert("inferenceConfig".to_string(), Value::Object(inference));
     if let Some(tool_config) = tool_config {
         body.insert("toolConfig".to_string(), tool_config);
@@ -4803,5 +4896,77 @@ mod tests {
                 ],
             }])
         );
+    }
+
+    #[test]
+    fn lowers_generation_options_and_tool_choice_from_native() {
+        let config = test_config("us.anthropic.claude-sonnet-4-6");
+        let tools = vec![read_tool()];
+        let native = json!({
+            "topP": 0.8,
+            "topK": 40,
+            "stop": ["STOP", "END"],
+            "toolChoice": {"type": "required"},
+        });
+        let body = build(
+            &config,
+            &[ChatMessage::user("hi")],
+            &tools,
+            None,
+            Some(64),
+            Some(&native),
+        )
+        .unwrap();
+        assert_eq!(
+            body["inferenceConfig"],
+            json!({"maxTokens": 64, "temperature": 0, "topP": 0.8, "stopSequences": ["STOP", "END"]})
+        );
+        assert_eq!(body["additionalModelRequestFields"], json!({"top_k": 40}));
+        assert_eq!(body["toolConfig"]["toolChoice"], json!({"any": {}}));
+
+        for (choice, expected) in [
+            (json!({"type": "auto"}), Some(json!({"auto": {}}))),
+            (json!({"type": "none"}), None),
+            (
+                json!({"type": "tool", "name": "read"}),
+                Some(json!({"tool": {"name": "read"}})),
+            ),
+        ] {
+            let body = build(
+                &config,
+                &[ChatMessage::user("hi")],
+                &tools,
+                None,
+                None,
+                Some(&json!({"toolChoice": choice})),
+            )
+            .unwrap();
+            match expected {
+                Some(expected) => assert_eq!(body["toolConfig"]["toolChoice"], expected),
+                None => assert!(body["toolConfig"].get("toolChoice").is_none()),
+            }
+        }
+
+        for malformed in [
+            json!({"topP": "fast"}),
+            json!({"topK": "many"}),
+            json!({"stop": "END"}),
+            json!({"stop": [1]}),
+            json!({"toolChoice": {"type": "sometimes"}}),
+            json!({"toolChoice": {"type": "tool"}}),
+        ] {
+            assert!(
+                build(
+                    &config,
+                    &[ChatMessage::user("hi")],
+                    &tools,
+                    None,
+                    None,
+                    Some(&malformed),
+                )
+                .is_err(),
+                "malformed options must fail: {malformed}"
+            );
+        }
     }
 }

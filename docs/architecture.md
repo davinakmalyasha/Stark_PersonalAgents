@@ -222,7 +222,7 @@ Delivered/cancelled rows are pruned after 30 days; the message is the record.
 | `stark-server` | Axum routes, SSE, pairing, composition root |
 | `stark-orchestration` | Admission, live-run registry, terminal supervisor, durable command ledger |
 | `stark-core` | Agent loop, delegation, compaction, rollout traces, workspaces |
-| `stark-providers` | OpenAI Chat, OpenAI Responses and Anthropic Messages protocols, streaming, retries, tool-call deltas |
+| `stark-providers` | OpenAI Chat, OpenAI Responses, Anthropic Messages and Gemini protocols, streaming, retries, tool-call deltas |
 | `stark-tools` | Tool dispatch, inventory, skills, MCP, search, browser, retention |
 | `stark-store` | SQLite, JSONL sessions, rollout logs, snapshots, backups |
 | `stark-policy` | Approval policy and command rules |
@@ -255,8 +255,13 @@ uses developer messages for system text, assistant/function_call/custom_tool_cal
 items and function_call_output/custom_tool_call_output results, `strict:false`
 function tools, shared freeform/custom tool parsing, effort/verbosity options,
 and maps `response.*` item and tool-argument deltas, merged usage, errors and
-completed/incomplete stop reasons into the same canonical events. Unknown kinds
-are reported as config issues and fall back to OpenAI Chat.
+completed/incomplete stop reasons into the same canonical events. `gemini`
+(or `google`) speaks Google's `:streamGenerateContent?alt=sse` API with
+`x-goog-api-key`, `systemInstruction`, inline media, function declarations and
+responses, Gemini effort `thinkingConfig`, and cumulative `usageMetadata`;
+its stream parser maps thought/text/function-call parts and finish reasons into
+the same provider events. Unknown kinds are reported as config issues and fall
+back to OpenAI Chat.
 
 The desktop provider panel manages those saved keys through local-only
 `/api/provider/keys*` routes and reads OpenCode Go allowance from the official

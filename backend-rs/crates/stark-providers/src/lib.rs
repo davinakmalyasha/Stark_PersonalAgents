@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use thiserror::Error;
 
 mod anthropic;
+mod gemini;
 mod responses;
 
 #[derive(Debug, Clone)]
@@ -265,6 +266,8 @@ pub enum ProviderProtocol {
     AnthropicCompatible,
     /// OpenAI Responses (`/responses`) streaming protocol.
     OpenAiResponses,
+    /// Google Gemini `generateContent` streaming protocol.
+    Gemini,
 }
 
 impl ProviderProtocol {
@@ -276,6 +279,7 @@ impl ProviderProtocol {
                 Some(Self::AnthropicCompatible)
             }
             "openai-responses" | "responses" | "open-responses" => Some(Self::OpenAiResponses),
+            "gemini" | "google" | "google-generative-ai" | "generate-content" => Some(Self::Gemini),
             _ => None,
         }
     }
@@ -286,11 +290,16 @@ impl ProviderProtocol {
             Self::AnthropicMessages => "anthropic",
             Self::AnthropicCompatible => "anthropic-compatible",
             Self::OpenAiResponses => "openai-responses",
+            Self::Gemini => "gemini",
         }
     }
 
     pub fn is_anthropic(self) -> bool {
         matches!(self, Self::AnthropicMessages | Self::AnthropicCompatible)
+    }
+
+    pub fn uses_bearer(self) -> bool {
+        matches!(self, Self::OpenAiChat | Self::OpenAiResponses)
     }
 
     /// Request endpoint for this protocol and provider config.
@@ -300,6 +309,7 @@ impl ProviderProtocol {
             Self::AnthropicMessages => anthropic::endpoint(config, true),
             Self::AnthropicCompatible => anthropic::endpoint(config, false),
             Self::OpenAiResponses => responses::endpoint(config),
+            Self::Gemini => gemini::endpoint(config),
         }
     }
 
@@ -315,6 +325,11 @@ impl ProviderProtocol {
                 anthropic::headers(config, body, self == Self::AnthropicMessages, session)
             }
             Self::OpenAiResponses => session_headers(config, session),
+            Self::Gemini => {
+                let mut headers = vec![("x-goog-api-key", config.api_key.clone())];
+                headers.extend(session_headers(config, session));
+                headers
+            }
         }
     }
 }
@@ -1941,6 +1956,8 @@ impl Provider {
             request
                 .header("x-api-key", &self.config.api_key)
                 .header("anthropic-version", anthropic::VERSION)
+        } else if self.protocol == ProviderProtocol::Gemini {
+            request.header("x-goog-api-key", &self.config.api_key)
         } else {
             request.bearer_auth(&self.config.api_key)
         };
@@ -2505,6 +2522,14 @@ impl Provider {
                     max_output_tokens: max_output,
                 })?
             }
+            ProviderProtocol::Gemini => gemini::build_body(&gemini::RequestBody {
+                config,
+                messages,
+                tools: &projected,
+                temperature,
+                effort: session.and_then(|session| session.reasoning_effort),
+                max_output_tokens: max_output,
+            })?,
             ProviderProtocol::OpenAiChat => {
                 let (outgoing_tools, converted_customs) = freeform_tools(&projected, formats);
                 customs = converted_customs;
@@ -2557,10 +2582,10 @@ impl Provider {
         let max_attempts = request_max_retries();
         let mut attempt = 0u64;
         let response = loop {
-            let mut request = if protocol.is_anthropic() {
-                self.client.post(&endpoint)
-            } else {
+            let mut request = if protocol.uses_bearer() {
                 self.client.post(&endpoint).bearer_auth(&config.api_key)
+            } else {
+                self.client.post(&endpoint)
             };
             for (name, value) in &headers {
                 request = request.header(*name, value);
@@ -2632,10 +2657,16 @@ impl Provider {
                     if attempt < 2 && retry_cap < current {
                         attempt += 1;
                         max_output = Some(retry_cap);
-                        if protocol == ProviderProtocol::OpenAiResponses {
-                            body["max_output_tokens"] = json!(retry_cap);
-                        } else {
-                            body["max_tokens"] = json!(retry_cap);
+                        match protocol {
+                            ProviderProtocol::OpenAiResponses => {
+                                body["max_output_tokens"] = json!(retry_cap);
+                            }
+                            ProviderProtocol::Gemini => {
+                                body["generationConfig"]["maxOutputTokens"] = json!(retry_cap);
+                            }
+                            _ => {
+                                body["max_tokens"] = json!(retry_cap);
+                            }
                         }
                         continue;
                     }
@@ -2660,6 +2691,7 @@ impl Provider {
             let mut saw_done = false;
             let mut anthropic_parser = anthropic::AnthropicStreamParser::default();
             let mut responses_parser = responses::ResponsesStreamParser::default();
+            let mut gemini_parser = gemini::GeminiStreamParser::default();
             loop {
                 // A stalled connection must surface as an error, not a hang.
                 let next = match tokio::time::timeout(idle, events.next()).await
@@ -2685,12 +2717,16 @@ impl Provider {
                 {
                     continue;
                 }
+                if protocol == ProviderProtocol::Gemini && !gemini::accepts_sse_frame(&next.event, &next.data) {
+                    continue;
+                }
                 let parsed = match protocol {
                     ProviderProtocol::AnthropicMessages
                     | ProviderProtocol::AnthropicCompatible => {
                         anthropic_parser.parse_event(&next.data)
                     }
                     ProviderProtocol::OpenAiResponses => responses_parser.parse_event(&next.data),
+                    ProviderProtocol::Gemini => gemini_parser.parse_event(&next.data),
                     ProviderProtocol::OpenAiChat => parse_sse_data(&next.data),
                 };
                 let parsed = match parsed {
@@ -2699,6 +2735,14 @@ impl Provider {
                     Err(error) => Err(error)?,
                 };
                 for event in parsed {
+                    if matches!(&event, ProviderEvent::Done { .. }) {
+                        saw_done = true;
+                    }
+                    yield event;
+                }
+            }
+            if protocol == ProviderProtocol::Gemini && !saw_done {
+                for event in gemini_parser.finish() {
                     if matches!(&event, ProviderEvent::Done { .. }) {
                         saw_done = true;
                     }
@@ -2716,6 +2760,9 @@ impl Provider {
                     }
                     ProviderProtocol::OpenAiResponses => {
                         "stream disconnected before completion: provider closed the stream without response.completed"
+                    }
+                    ProviderProtocol::Gemini => {
+                        "stream disconnected before completion: provider closed the stream without finish metadata"
                     }
                     ProviderProtocol::OpenAiChat => {
                         "stream disconnected before completion: provider closed the stream without a finish_reason or [DONE]"
@@ -2994,6 +3041,14 @@ mod tests {
         assert_eq!(
             ProviderProtocol::from_kind("responses"),
             Some(ProviderProtocol::OpenAiResponses)
+        );
+        assert_eq!(
+            ProviderProtocol::from_kind("gemini"),
+            Some(ProviderProtocol::Gemini)
+        );
+        assert_eq!(
+            ProviderProtocol::from_kind("google"),
+            Some(ProviderProtocol::Gemini)
         );
         assert_eq!(ProviderProtocol::from_kind("unknown"), None);
     }

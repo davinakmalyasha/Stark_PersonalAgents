@@ -441,18 +441,35 @@ fn canonical_finish(raw: Option<&str>) -> (Value, Option<Value>) {
     // Upstream always propagates the raw provider finish string.
     let raw_value = raw.map(|value| json!(value));
     match raw {
-        Some("stop" | "end" | "end_turn" | "stop_sequence" | "pause_turn") => {
+        Some("stop" | "end" | "end_turn" | "stop_sequence" | "pause_turn" | "STOP") => {
             (json!("stop"), raw_value)
         }
-        Some("length" | "max_tokens" | "max_output_tokens" | "model_context_window_exceeded") => {
-            (json!("length"), raw_value)
-        }
+        Some(
+            "length"
+            | "max_tokens"
+            | "max_output_tokens"
+            | "MAX_TOKENS"
+            | "model_context_window_exceeded",
+        ) => (json!("length"), raw_value),
         Some("tool_calls" | "function_call" | "tool-calls" | "tool_use") => {
             (json!("tool-calls"), raw_value)
         }
-        Some("content_filter" | "sensitive" | "content-filter" | "refusal") => {
-            (json!("content-filter"), raw_value)
-        }
+        Some(
+            "content_filter"
+            | "sensitive"
+            | "content-filter"
+            | "refusal"
+            | "IMAGE_SAFETY"
+            | "RECITATION"
+            | "SAFETY"
+            | "BLOCKLIST"
+            | "PROHIBITED_CONTENT"
+            | "SPII"
+            | "MODEL_ARMOR"
+            | "IMAGE_PROHIBITED_CONTENT"
+            | "IMAGE_RECITATION"
+            | "LANGUAGE",
+        ) => (json!("content-filter"), raw_value),
         Some(_) => (json!("unknown"), raw_value),
         None => (json!("unknown"), None),
     }
@@ -468,7 +485,13 @@ fn announces_tool_calls(raw: Option<&str>) -> bool {
 fn is_length_finish(raw: Option<&str>) -> bool {
     matches!(
         raw,
-        Some("length" | "max_tokens" | "max_output_tokens" | "model_context_window_exceeded")
+        Some(
+            "length"
+                | "max_tokens"
+                | "max_output_tokens"
+                | "MAX_TOKENS"
+                | "model_context_window_exceeded",
+        )
     )
 }
 
@@ -6961,7 +6984,10 @@ mod tests {
             ("pause_turn", "stop"),
             ("max_tokens", "length"),
             ("max_output_tokens", "length"),
+            ("MAX_TOKENS", "length"),
             ("model_context_window_exceeded", "length"),
+            ("STOP", "stop"),
+            ("SAFETY", "content-filter"),
             ("tool_use", "tool-calls"),
             ("refusal", "content-filter"),
         ] {

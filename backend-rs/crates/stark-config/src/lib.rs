@@ -48,7 +48,8 @@ fn default_kind() -> String {
 /// legacy OpenAI Chat Completions surface; `anthropic` is the native Anthropic
 /// Messages transport and `anthropic-compatible`/`anthropic-messages` are the
 /// plain HTTP+SSE Messages surface for compatible hosts; `openai-responses`
-/// (or `responses`) selects the OpenAI Responses API.
+/// (or `responses`) selects the OpenAI Responses API; `gemini` (or `google`)
+/// selects Google's Gemini generateContent protocol.
 pub const PROVIDER_KINDS: &[&str] = &[
     "openai-compatible",
     "openai-chat",
@@ -60,6 +61,10 @@ pub const PROVIDER_KINDS: &[&str] = &[
     "openai-responses",
     "responses",
     "open-responses",
+    "gemini",
+    "google",
+    "google-generative-ai",
+    "generate-content",
 ];
 
 pub fn provider_kind_supported(kind: &str) -> bool {

@@ -15193,6 +15193,8 @@ async fn verify_provider_key(
         request
             .header("x-api-key", api_key)
             .header("anthropic-version", "2023-06-01")
+    } else if protocol == ProviderProtocol::Gemini {
+        request.header("x-goog-api-key", api_key)
     } else {
         request.bearer_auth(api_key)
     };
@@ -21395,6 +21397,11 @@ mod tests {
             providers["opencode"].protocol(),
             ProviderProtocol::OpenAiResponses
         );
+        value["providers"]["opencode"]["kind"] = json!("gemini");
+        std::fs::write(&path, serde_json::to_string_pretty(&value).unwrap()).unwrap();
+        config.reload();
+        let providers = build_provider_map(&config);
+        assert_eq!(providers["opencode"].protocol(), ProviderProtocol::Gemini);
     }
 
     async fn group_provider_response(

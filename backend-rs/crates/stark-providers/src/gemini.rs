@@ -3,12 +3,14 @@
 //! Ports upstream `vendor/opencode/packages/ai/src/protocols/gemini.ts` for
 //! Stark's message/tool surface, including `thoughtSignature` replay on
 //! reasoning, visible-text and function-call parts (with upstream's
-//! skip-signature sentinel for unsigned Gemini 3 calls), continuation-token
-//! request chaining with continued-usage aggregation, and native generation
-//! options (`cachedContent`, `safetySettings`, `serviceTier`,
-//! `thinkingConfig` with budget fitting, and unknown `generationConfig` keys).
-//! Inline media output and multiple visible text blocks (flattened into one
-//! assistant text part) are not yet represented by Stark's event contract.
+//! skip-signature sentinel for unsigned Gemini 3 calls), tool-result media
+//! lowering (nested function-response parts on Gemini 3 and legacy hoisted
+//! media turns on Gemini 2.5), continuation-token request chaining with
+//! continued-usage aggregation, and native generation options (`cachedContent`,
+//! `safetySettings`, `serviceTier`, `thinkingConfig` with budget fitting, and
+//! unknown `generationConfig` keys). Inline media output, remote video
+//! `fileData` references and multiple visible text blocks (flattened into one
+//! assistant text part) are not yet represented by Stark's contract.
 
 use std::collections::{HashMap, HashSet};
 
@@ -225,6 +227,28 @@ fn omits_function_call_ids(model_id: &str) -> bool {
     digits.parse::<u32>().is_ok_and(|major| major < 3)
 }
 
+fn routes_legacy_tool_media(model_id: &str) -> bool {
+    let lowered = model_id.to_ascii_lowercase();
+    for pattern in ["gemini-2.5", "gemini-2-5"] {
+        if let Some(index) = lowered.find(pattern) {
+            let rest = &lowered[index + pattern.len()..];
+            if rest.is_empty() || rest.starts_with('.') || rest.starts_with('-') {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn flush_tool_media(contents: &mut Vec<Value>, pending: &mut Vec<Value>) {
+    if pending.is_empty() {
+        return;
+    }
+    let mut parts = vec![json!({"text": "Attached media from tool result:"})];
+    parts.append(pending);
+    contents.push(json!({"role": "user", "parts": parts}));
+}
+
 fn lower_media(image: &ImagePart) -> Result<Value, ProviderError> {
     let raw = image.url.trim();
     if let Some(rest) = raw.strip_prefix("data:") {
@@ -251,11 +275,16 @@ fn lower_media(image: &ImagePart) -> Result<Value, ProviderError> {
 pub(crate) fn build_body(input: &RequestBody<'_>) -> Result<Value, ProviderError> {
     let options = parse_native_options(input.native)?;
     let omit_ids = omits_function_call_ids(&input.config.model);
+    let legacy_tool_media = routes_legacy_tool_media(&input.config.model);
     let metadata_key = crate::metadata_key(ProviderProtocol::Gemini, input.config);
     let mut contents: Vec<Value> = Vec::new();
+    let mut pending_media: Vec<Value> = Vec::new();
     let mut system: Vec<Value> = Vec::new();
     let mut call_names: HashMap<String, String> = HashMap::new();
     for (index, message) in input.messages.iter().enumerate() {
+        if message.role != "tool" {
+            flush_tool_media(&mut contents, &mut pending_media);
+        }
         match message.role.as_str() {
             "system" => {
                 let text = message.content.clone().unwrap_or_default();
@@ -388,6 +417,20 @@ pub(crate) fn build_body(input: &RequestBody<'_>) -> Result<Value, ProviderError
                     "response".to_string(),
                     json!({"name": name, "content": content}),
                 );
+                let mut media: Vec<Value> = Vec::new();
+                for image in &message.images {
+                    let lowered = lower_media(image)?;
+                    // Nested fileData can be accepted without the model seeing
+                    // the video, even on newer Gemini models.
+                    if legacy_tool_media || lowered.get("fileData").is_some() {
+                        pending_media.push(lowered);
+                    } else {
+                        media.push(lowered);
+                    }
+                }
+                if !media.is_empty() {
+                    function_response.insert("parts".to_string(), Value::Array(media));
+                }
                 let part = json!({"functionResponse": Value::Object(function_response)});
                 let merge = contents.last().is_some_and(|previous| {
                     previous.get("role").and_then(Value::as_str) == Some("user")
@@ -412,6 +455,7 @@ pub(crate) fn build_body(input: &RequestBody<'_>) -> Result<Value, ProviderError
             _ => {}
         }
     }
+    flush_tool_media(&mut contents, &mut pending_media);
 
     let definitions: Vec<Value> = input
         .tools
@@ -2082,5 +2126,346 @@ mod tests {
             ProviderEvent::Done { finish_reason: Some(reason) } if reason == "MAX_TOKENS"
         )));
         assert_eq!(bodies.lock().unwrap().len(), 1);
+    }
+
+    fn tool_with_images(id: &str, name: &str, text: &str, images: Vec<ImagePart>) -> ChatMessage {
+        ChatMessage {
+            role: "tool".to_string(),
+            content: Some(text.to_string()),
+            tool_calls: None,
+            tool_call_id: Some(id.to_string()),
+            name: Some(name.to_string()),
+            images,
+            reasoning: Vec::new(),
+            text_native: None,
+        }
+    }
+
+    fn data_url(mime: &str, data: &str) -> String {
+        format!("data:{mime};base64,{data}")
+    }
+
+    #[test]
+    fn lowers_tool_media_legacy_and_nests_for_gemini3() {
+        let config = test_config("google", "gemini-2.5-flash");
+        let messages = vec![
+            ChatMessage::assistant_tool_calls(
+                None,
+                vec![ToolCall::function(
+                    "call_image",
+                    "read",
+                    r#"{"path":"pixel.png"}"#,
+                )],
+            ),
+            tool_with_images(
+                "call_image",
+                "read",
+                "Image read successfully",
+                vec![
+                    ImagePart {
+                        url: data_url("image/png", "AAECAw=="),
+                        note: "pixel.png".to_string(),
+                    },
+                    ImagePart {
+                        url: data_url("application/pdf", "JVBERi0xLjQ="),
+                        note: String::new(),
+                    },
+                ],
+            ),
+        ];
+        let body = build_body(&RequestBody {
+            config: &config,
+            messages: &messages,
+            tools: &[],
+            temperature: 0.0,
+            effort: None,
+            max_output_tokens: None,
+            native: None,
+        })
+        .unwrap();
+        assert_eq!(
+            body["contents"],
+            json!([
+                {
+                    "role": "model",
+                    "parts": [{
+                        "functionCall": {"name": "read", "args": {"path": "pixel.png"}},
+                        "thoughtSignature": "skip_thought_signature_validator",
+                    }],
+                },
+                {
+                    "role": "user",
+                    "parts": [{
+                        "functionResponse": {
+                            "name": "read",
+                            "response": {"name": "read", "content": "Image read successfully"},
+                        },
+                    }],
+                },
+                {
+                    "role": "user",
+                    "parts": [
+                        {"text": "Attached media from tool result:"},
+                        {"inlineData": {"mimeType": "image/png", "data": "AAECAw=="}},
+                        {"inlineData": {"mimeType": "application/pdf", "data": "JVBERi0xLjQ="}},
+                    ],
+                },
+            ])
+        );
+
+        let config = test_config("google", "gemini-3-flash-preview");
+        let messages = vec![
+            ChatMessage::assistant_tool_calls(
+                None,
+                vec![ToolCall::function(
+                    "call_image",
+                    "read",
+                    r#"{"path":"pixel.png"}"#,
+                )],
+            ),
+            tool_with_images(
+                "call_image",
+                "read",
+                "Image read successfully",
+                vec![ImagePart {
+                    url: data_url("image/png", "AAECAw=="),
+                    note: "pixel.png".to_string(),
+                }],
+            ),
+        ];
+        let body = build_body(&RequestBody {
+            config: &config,
+            messages: &messages,
+            tools: &[],
+            temperature: 0.0,
+            effort: None,
+            max_output_tokens: None,
+            native: None,
+        })
+        .unwrap();
+        assert_eq!(
+            body["contents"],
+            json!([
+                {
+                    "role": "model",
+                    "parts": [{
+                        "functionCall": {
+                            "id": "call_image",
+                            "name": "read",
+                            "args": {"path": "pixel.png"},
+                        },
+                        "thoughtSignature": "skip_thought_signature_validator",
+                    }],
+                },
+                {
+                    "role": "user",
+                    "parts": [{
+                        "functionResponse": {
+                            "id": "call_image",
+                            "name": "read",
+                            "response": {"name": "read", "content": "Image read successfully"},
+                            "parts": [{"inlineData": {"mimeType": "image/png", "data": "AAECAw=="}}],
+                        },
+                    }],
+                },
+            ])
+        );
+
+        assert!(routes_legacy_tool_media("gemini-2.5-flash"));
+        assert!(routes_legacy_tool_media("gemini-2-5-flash"));
+        assert!(routes_legacy_tool_media("gemini-2.5"));
+        assert!(!routes_legacy_tool_media("gemini-2.5x"));
+        assert!(!routes_legacy_tool_media("gemini-3-flash-preview"));
+        assert!(!routes_legacy_tool_media("gemma-3-27b-it"));
+    }
+
+    #[test]
+    fn lowers_tool_media_with_empty_text_and_strips_data_urls() {
+        let config = test_config("google", "gemini-2.5-flash");
+        let messages = vec![
+            ChatMessage::user_with_images(
+                "",
+                vec![ImagePart {
+                    url: data_url("image/png", "AAEC"),
+                    note: String::new(),
+                }],
+            ),
+            tool_with_images(
+                "call_image",
+                "read",
+                "",
+                vec![ImagePart {
+                    url: data_url("image/jpeg", "/9j/"),
+                    note: String::new(),
+                }],
+            ),
+        ];
+        let body = build_body(&RequestBody {
+            config: &config,
+            messages: &messages,
+            tools: &[],
+            temperature: 0.0,
+            effort: None,
+            max_output_tokens: None,
+            native: None,
+        })
+        .unwrap();
+        assert_eq!(
+            body["contents"],
+            json!([
+                {
+                    "role": "user",
+                    "parts": [{"inlineData": {"mimeType": "image/png", "data": "AAEC"}}],
+                },
+                {
+                    "role": "user",
+                    "parts": [{
+                        "functionResponse": {
+                            "name": "read",
+                            "response": {"name": "read", "content": ""},
+                        },
+                    }],
+                },
+                {
+                    "role": "user",
+                    "parts": [
+                        {"text": "Attached media from tool result:"},
+                        {"inlineData": {"mimeType": "image/jpeg", "data": "/9j/"}},
+                    ],
+                },
+            ])
+        );
+    }
+
+    #[test]
+    fn flushes_pending_tool_media_before_system_updates_and_merges_legacy_turns() {
+        let config = test_config("google", "gemini-2.5-flash");
+        let messages = vec![
+            ChatMessage::assistant_tool_calls(
+                None,
+                vec![ToolCall::function("call_1", "shot", "{}")],
+            ),
+            tool_with_images(
+                "call_1",
+                "shot",
+                "",
+                vec![ImagePart {
+                    url: data_url("image/png", "AAEC"),
+                    note: String::new(),
+                }],
+            ),
+            ChatMessage::system("Update."),
+        ];
+        let body = build_body(&RequestBody {
+            config: &config,
+            messages: &messages,
+            tools: &[],
+            temperature: 0.0,
+            effort: None,
+            max_output_tokens: None,
+            native: None,
+        })
+        .unwrap();
+        assert_eq!(
+            body["contents"],
+            json!([
+                {
+                    "role": "model",
+                    "parts": [{
+                        "functionCall": {"name": "shot", "args": {}},
+                        "thoughtSignature": "skip_thought_signature_validator",
+                    }],
+                },
+                {
+                    "role": "user",
+                    "parts": [{
+                        "functionResponse": {
+                            "name": "shot",
+                            "response": {"name": "shot", "content": ""},
+                        },
+                    }],
+                },
+                {
+                    "role": "user",
+                    "parts": [
+                        {"text": "Attached media from tool result:"},
+                        {"inlineData": {"mimeType": "image/png", "data": "AAEC"}},
+                        {"text": "<system-update>\nUpdate.\n</system-update>"},
+                    ],
+                },
+            ])
+        );
+
+        let messages = vec![
+            ChatMessage::assistant_tool_calls(
+                None,
+                vec![
+                    ToolCall::function("call_1", "shot", "{}"),
+                    ToolCall::function("call_2", "shot", "{}"),
+                ],
+            ),
+            tool_with_images(
+                "call_1",
+                "shot",
+                "",
+                vec![ImagePart {
+                    url: data_url("image/png", "AAEC"),
+                    note: String::new(),
+                }],
+            ),
+            tool_with_images("call_2", "shot", "no image here", Vec::new()),
+        ];
+        let body = build_body(&RequestBody {
+            config: &config,
+            messages: &messages,
+            tools: &[],
+            temperature: 0.0,
+            effort: None,
+            max_output_tokens: None,
+            native: None,
+        })
+        .unwrap();
+        assert_eq!(
+            body["contents"],
+            json!([
+                {
+                    "role": "model",
+                    "parts": [
+                        {
+                            "functionCall": {"name": "shot", "args": {}},
+                            "thoughtSignature": "skip_thought_signature_validator",
+                        },
+                        {
+                            "functionCall": {"name": "shot", "args": {}},
+                            "thoughtSignature": "skip_thought_signature_validator",
+                        },
+                    ],
+                },
+                {
+                    "role": "user",
+                    "parts": [
+                        {
+                            "functionResponse": {
+                                "name": "shot",
+                                "response": {"name": "shot", "content": ""},
+                            },
+                        },
+                        {
+                            "functionResponse": {
+                                "name": "shot",
+                                "response": {"name": "shot", "content": "no image here"},
+                            },
+                        },
+                    ],
+                },
+                {
+                    "role": "user",
+                    "parts": [
+                        {"text": "Attached media from tool result:"},
+                        {"inlineData": {"mimeType": "image/png", "data": "AAEC"}},
+                    ],
+                },
+            ])
+        );
     }
 }

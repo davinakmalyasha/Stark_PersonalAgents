@@ -281,7 +281,9 @@ and are replayed only for the producing provider/model/route (upstream
 `canReplay`); OpenAI Chat replays readable reasoning as `reasoning_content`.
 `gemini` (or `google`) speaks Google's `:streamGenerateContent?alt=sse` API with
 `x-goog-api-key`, `systemInstruction`, inline media, function declarations and
-responses, Gemini effort `thinkingConfig`, native generation options
+responses (including tool-result media nested in function-response parts on
+Gemini 3 and hoisted legacy media turns on Gemini 2.5), Gemini effort
+`thinkingConfig`, native generation options
 (`cachedContent`, `safetySettings`, `serviceTier`, budget-fitted
 `thinkingConfig`, unknown `generationConfig` pass-through), continuation-token
 request chaining with continued-usage aggregation, and cumulative

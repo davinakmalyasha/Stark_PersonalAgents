@@ -9,6 +9,7 @@ use serde_json::{Map, Value, json};
 use thiserror::Error;
 
 mod anthropic;
+mod bedrock;
 mod gemini;
 mod responses;
 
@@ -268,6 +269,8 @@ pub enum ProviderProtocol {
     OpenAiResponses,
     /// Google Gemini `generateContent` streaming protocol.
     Gemini,
+    /// Amazon Bedrock Converse streaming protocol (AWS event stream).
+    BedrockConverse,
 }
 
 impl ProviderProtocol {
@@ -280,6 +283,9 @@ impl ProviderProtocol {
             }
             "openai-responses" | "responses" | "open-responses" => Some(Self::OpenAiResponses),
             "gemini" | "google" | "google-generative-ai" | "generate-content" => Some(Self::Gemini),
+            "amazon-bedrock" | "bedrock" | "bedrock-converse" | "converse" => {
+                Some(Self::BedrockConverse)
+            }
             _ => None,
         }
     }
@@ -291,6 +297,7 @@ impl ProviderProtocol {
             Self::AnthropicCompatible => "anthropic-compatible",
             Self::OpenAiResponses => "openai-responses",
             Self::Gemini => "gemini",
+            Self::BedrockConverse => "bedrock-converse",
         }
     }
 
@@ -299,7 +306,10 @@ impl ProviderProtocol {
     }
 
     pub fn uses_bearer(self) -> bool {
-        matches!(self, Self::OpenAiChat | Self::OpenAiResponses)
+        matches!(
+            self,
+            Self::OpenAiChat | Self::OpenAiResponses | Self::BedrockConverse
+        )
     }
 
     /// Request endpoint for this protocol and provider config.
@@ -310,6 +320,7 @@ impl ProviderProtocol {
             Self::AnthropicCompatible => anthropic::endpoint(config, false),
             Self::OpenAiResponses => responses::endpoint(config),
             Self::Gemini => gemini::endpoint(config),
+            Self::BedrockConverse => bedrock::endpoint(config),
         }
     }
 
@@ -330,6 +341,7 @@ impl ProviderProtocol {
                 headers.extend(session_headers(config, session));
                 headers
             }
+            Self::BedrockConverse => bedrock::headers(config, session),
         }
     }
 }
@@ -347,7 +359,16 @@ pub fn metadata_key(protocol: ProviderProtocol, config: &ProviderConfig) -> Stri
             ProviderProtocol::OpenAiResponses => "openai".to_string(),
             ProviderProtocol::Gemini => "google".to_string(),
             ProviderProtocol::OpenAiChat => mode.to_string(),
+            ProviderProtocol::BedrockConverse => "bedrock".to_string(),
         };
+    }
+    if protocol == ProviderProtocol::BedrockConverse
+        && matches!(
+            mode.to_ascii_lowercase().as_str(),
+            "amazon-bedrock" | "bedrock" | "bedrock-converse"
+        )
+    {
+        return "bedrock".to_string();
     }
     mode.to_string()
 }
@@ -2793,6 +2814,15 @@ impl Provider {
                 effort: session.and_then(|session| session.reasoning_effort),
                 max_output_tokens: max_output,
             })?,
+            ProviderProtocol::BedrockConverse => bedrock::build_body(&bedrock::RequestBody {
+                config,
+                messages,
+                tools: &projected,
+                temperature,
+                effort: session.and_then(|session| session.reasoning_effort),
+                max_output_tokens: max_output,
+                native: session.and_then(|session| session.native),
+            })?,
             ProviderProtocol::OpenAiChat => {
                 let (outgoing_tools, converted_customs) = freeform_tools(&projected, formats);
                 customs = converted_customs;
@@ -2927,6 +2957,9 @@ impl Provider {
                             ProviderProtocol::Gemini => {
                                 body["generationConfig"]["maxOutputTokens"] = json!(retry_cap);
                             }
+                            ProviderProtocol::BedrockConverse => {
+                                body["inferenceConfig"]["maxTokens"] = json!(retry_cap);
+                            }
                             _ => {
                                 body["max_tokens"] = json!(retry_cap);
                             }
@@ -2948,97 +2981,146 @@ impl Provider {
         };
 
         let idle = stream_idle_timeout();
-        let events = response.bytes_stream().eventsource();
-        let stream = async_stream::try_stream! {
-            let mut events = Box::pin(events);
-            let mut saw_done = false;
-            let mut anthropic_parser = anthropic::AnthropicStreamParser::default();
-            let mut responses_parser = responses::ResponsesStreamParser::default();
-            let mut gemini_parser = gemini::GeminiStreamParser::default();
-            loop {
-                // A stalled connection must surface as an error, not a hang.
-                let next = match tokio::time::timeout(idle, events.next()).await
-                {
-                    Err(_) if saw_done => break,
-                    Err(_) => Err(ProviderError::stream(
-                        format!("no data from the provider for {}s (stream stalled or connection lagging)", idle.as_secs()),
-                    ))?,
-                    Ok(None) => break,
-                    Ok(Some(Err(_))) if saw_done => break,
-                    Ok(Some(Err(error))) => Err(ProviderError::stream(format!(
-                        "connection lost mid-stream: {error}"
-                    )))?,
-                    Ok(Some(Ok(event))) => event,
-                };
-                if protocol.is_anthropic()
-                    && !anthropic::accepts_sse_frame(&next.event, &next.data)
-                {
-                    continue;
+        let stream: EventStream = if protocol == ProviderProtocol::BedrockConverse {
+            let mut body_stream = response.bytes_stream();
+            let mut decoder = bedrock::EventStreamDecoder::default();
+            let metadata_key = crate::metadata_key(ProviderProtocol::BedrockConverse, config);
+            let mut parser = bedrock::BedrockStreamParser::new(metadata_key);
+            Box::pin(async_stream::try_stream! {
+                let mut saw_done = false;
+                loop {
+                    let next = match tokio::time::timeout(idle, body_stream.next()).await {
+                        Err(_) if saw_done => break,
+                        Err(_) => Err(ProviderError::stream(format!(
+                            "no data from the provider for {}s (stream stalled or connection lagging)",
+                            idle.as_secs()
+                        )))?,
+                        Ok(None) => break,
+                        Ok(Some(Err(_))) if saw_done => break,
+                        Ok(Some(Err(error))) => Err(ProviderError::stream(format!(
+                            "connection lost mid-stream: {error}"
+                        )))?,
+                        Ok(Some(Ok(chunk))) => chunk,
+                    };
+                    for frame in decoder.push(&next)? {
+                        for event in parser.parse_frame(&frame)? {
+                            if matches!(&event, ProviderEvent::Done { .. }) {
+                                saw_done = true;
+                            }
+                            yield event;
+                        }
+                    }
                 }
-                if protocol == ProviderProtocol::OpenAiResponses
-                    && !responses::accepts_sse_frame(&next.event, &next.data)
-                {
-                    continue;
+                decoder.finish()?;
+                if !saw_done {
+                    for event in parser.finish() {
+                        if matches!(&event, ProviderEvent::Done { .. }) {
+                            saw_done = true;
+                        }
+                        yield event;
+                    }
                 }
-                if protocol == ProviderProtocol::Gemini && !gemini::accepts_sse_frame(&next.event, &next.data) {
-                    continue;
+                if !saw_done {
+                    Err(ProviderError::stream(
+                        "stream disconnected before completion: provider closed the stream without messageStop",
+                    ))?;
                 }
-                let parsed = match protocol {
-                    ProviderProtocol::AnthropicMessages
-                    | ProviderProtocol::AnthropicCompatible => {
-                        anthropic_parser.parse_event(&next.data)
+            })
+        } else {
+            let events = response.bytes_stream().eventsource();
+            Box::pin(async_stream::try_stream! {
+                let mut events = Box::pin(events);
+                let mut saw_done = false;
+                let mut anthropic_parser = anthropic::AnthropicStreamParser::default();
+                let mut responses_parser = responses::ResponsesStreamParser::default();
+                let mut gemini_parser = gemini::GeminiStreamParser::default();
+                loop {
+                    // A stalled connection must surface as an error, not a hang.
+                    let next = match tokio::time::timeout(idle, events.next()).await
+                    {
+                        Err(_) if saw_done => break,
+                        Err(_) => Err(ProviderError::stream(
+                            format!("no data from the provider for {}s (stream stalled or connection lagging)", idle.as_secs()),
+                        ))?,
+                        Ok(None) => break,
+                        Ok(Some(Err(_))) if saw_done => break,
+                        Ok(Some(Err(error))) => Err(ProviderError::stream(format!(
+                            "connection lost mid-stream: {error}"
+                        )))?,
+                        Ok(Some(Ok(event))) => event,
+                    };
+                    if protocol.is_anthropic()
+                        && !anthropic::accepts_sse_frame(&next.event, &next.data)
+                    {
+                        continue;
                     }
-                    ProviderProtocol::OpenAiResponses => responses_parser.parse_event(&next.data),
-                    ProviderProtocol::Gemini => gemini_parser.parse_event(&next.data),
-                    ProviderProtocol::OpenAiChat => parse_sse_data(&next.data),
-                };
-                let parsed = match parsed {
-                    Ok(parsed) => parsed,
-                    Err(_) if saw_done => break,
-                    Err(error) => Err(error)?,
-                };
-                for event in parsed {
-                    if matches!(&event, ProviderEvent::Done { .. }) {
-                        saw_done = true;
+                    if protocol == ProviderProtocol::OpenAiResponses
+                        && !responses::accepts_sse_frame(&next.event, &next.data)
+                    {
+                        continue;
                     }
-                    yield event;
+                    if protocol == ProviderProtocol::Gemini && !gemini::accepts_sse_frame(&next.event, &next.data) {
+                        continue;
+                    }
+                    let parsed = match protocol {
+                        ProviderProtocol::AnthropicMessages
+                        | ProviderProtocol::AnthropicCompatible => {
+                            anthropic_parser.parse_event(&next.data)
+                        }
+                        ProviderProtocol::OpenAiResponses => responses_parser.parse_event(&next.data),
+                        ProviderProtocol::Gemini => gemini_parser.parse_event(&next.data),
+                        ProviderProtocol::OpenAiChat => parse_sse_data(&next.data),
+                        ProviderProtocol::BedrockConverse => unreachable!("handled above"),
+                    };
+                    let parsed = match parsed {
+                        Ok(parsed) => parsed,
+                        Err(_) if saw_done => break,
+                        Err(error) => Err(error)?,
+                    };
+                    for event in parsed {
+                        if matches!(&event, ProviderEvent::Done { .. }) {
+                            saw_done = true;
+                        }
+                        yield event;
+                    }
                 }
-            }
-            if protocol == ProviderProtocol::Gemini && !saw_done {
-                for event in gemini_parser.finish() {
-                    if matches!(&event, ProviderEvent::Done { .. }) {
-                        saw_done = true;
+                if protocol == ProviderProtocol::Gemini && !saw_done {
+                    for event in gemini_parser.finish() {
+                        if matches!(&event, ProviderEvent::Done { .. }) {
+                            saw_done = true;
+                        }
+                        yield event;
                     }
-                    yield event;
                 }
-            }
-            if !saw_done {
-                // Codex's `CodexErrorDetails::Stream`: a stream that ends
-                // before the response is complete is transient, not a
-                // successful empty answer. The turn loop retries it.
-                let message = match protocol {
-                    ProviderProtocol::AnthropicMessages
-                    | ProviderProtocol::AnthropicCompatible => {
-                        "stream disconnected before completion: provider closed the stream without message_stop"
-                    }
-                    ProviderProtocol::OpenAiResponses => {
-                        "stream disconnected before completion: provider closed the stream without response.completed"
-                    }
-                    ProviderProtocol::Gemini => {
-                        "stream disconnected before completion: provider closed the stream without finish metadata"
-                    }
-                    ProviderProtocol::OpenAiChat => {
-                        "stream disconnected before completion: provider closed the stream without a finish_reason or [DONE]"
-                    }
-                };
-                Err(ProviderError::stream(message))?;
-            }
+                if !saw_done {
+                    // Codex's `CodexErrorDetails::Stream`: a stream that ends
+                    // before the response is complete is transient, not a
+                    // successful empty answer. The turn loop retries it.
+                    let message = match protocol {
+                        ProviderProtocol::AnthropicMessages
+                        | ProviderProtocol::AnthropicCompatible => {
+                            "stream disconnected before completion: provider closed the stream without message_stop"
+                        }
+                        ProviderProtocol::OpenAiResponses => {
+                            "stream disconnected before completion: provider closed the stream without response.completed"
+                        }
+                        ProviderProtocol::Gemini => {
+                            "stream disconnected before completion: provider closed the stream without finish metadata"
+                        }
+                        ProviderProtocol::OpenAiChat => {
+                            "stream disconnected before completion: provider closed the stream without a finish_reason or [DONE]"
+                        }
+                        ProviderProtocol::BedrockConverse => unreachable!("handled above"),
+                    };
+                    Err(ProviderError::stream(message))?;
+                }
+            })
         };
 
         Ok(if freeform {
-            freeform_stream(Box::pin(stream), customs)
+            freeform_stream(stream, customs)
         } else {
-            Box::pin(stream)
+            stream
         })
     }
 }
@@ -3312,6 +3394,23 @@ mod tests {
         assert_eq!(
             ProviderProtocol::from_kind("google"),
             Some(ProviderProtocol::Gemini)
+        );
+        for kind in ["amazon-bedrock", "bedrock", "bedrock-converse", "converse"] {
+            assert_eq!(
+                ProviderProtocol::from_kind(kind),
+                Some(ProviderProtocol::BedrockConverse),
+                "{kind}"
+            );
+        }
+        let bedrock_config = ProviderConfig {
+            mode: "amazon-bedrock".to_string(),
+            base_url: "https://bedrock-runtime.test".to_string(),
+            api_key: "test".to_string(),
+            model: "us.anthropic.claude-sonnet-4-6".to_string(),
+        };
+        assert_eq!(
+            metadata_key(ProviderProtocol::BedrockConverse, &bedrock_config),
+            "bedrock"
         );
         assert_eq!(ProviderProtocol::from_kind("unknown"), None);
     }

@@ -222,7 +222,7 @@ Delivered/cancelled rows are pruned after 30 days; the message is the record.
 | `stark-server` | Axum routes, SSE, pairing, composition root |
 | `stark-orchestration` | Admission, live-run registry, terminal supervisor, durable command ledger |
 | `stark-core` | Agent loop, delegation, compaction, rollout traces, workspaces |
-| `stark-providers` | OpenAI Chat, OpenAI Responses, Anthropic Messages and Gemini protocols, streaming, retries, tool-call deltas |
+| `stark-providers` | OpenAI Chat, OpenAI Responses, Anthropic Messages, Gemini and Bedrock Converse protocols, streaming, retries, tool-call deltas |
 | `stark-tools` | Tool dispatch, inventory, skills, MCP, search, browser, retention |
 | `stark-store` | SQLite, JSONL sessions, rollout logs, snapshots, backups |
 | `stark-policy` | Approval policy and command rules |
@@ -280,8 +280,14 @@ Gemini replay restores `thoughtSignature` on reasoning, visible-text and
 function-call parts scoped to the producing provider/model/route, and applies
 upstream's `skip_thought_signature_validator` sentinel to unsigned Gemini 3
 function calls while leaving unsigned siblings after a signed parallel call
-unmarked. Unknown kinds are reported as config issues and fall back to OpenAI
-Chat.
+unmarked. `amazon-bedrock` (or `bedrock`) speaks Bedrock Converse at
+`/model/{modelId}/converse-stream` with bearer-token auth, binary AWS
+event-stream framing (length/CRC validation and split frames), system/message
+lowering, media/documents, tool replay normalization, adaptive and budgeted
+Claude thinking with block-binding beta fields, and reasoning
+signature/redacted replay; SigV4/default credential-chain auth, cachePoint
+markers and toolChoice remain unrepresented. Unknown kinds are reported as
+config issues and fall back to OpenAI Chat.
 
 The desktop provider panel manages those saved keys through local-only
 `/api/provider/keys*` routes and reads OpenCode Go allowance from the official

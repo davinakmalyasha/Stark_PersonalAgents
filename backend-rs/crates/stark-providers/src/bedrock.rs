@@ -1,0 +1,3385 @@
+//! Amazon Bedrock Converse protocol: request lowering, AWS event-stream
+//! framing and stream parsing.
+//!
+//! Ports upstream `vendor/opencode/packages/ai/src/protocols/bedrock-converse.ts`
+//! and `bedrock-event-stream.ts` for Stark's message/tool surface, including
+//! Claude adaptive/budgeted thinking, thinking block binding defaults,
+//! reasoning signature/redacted replay, media lowering and binary
+//! event-stream decoding.
+//!
+//! DIVERGES FROM vendor/opencode:
+//! - SigV4 signing and the AWS default credential chain are not represented by
+//!   Stark's provider config yet; requests authenticate with a bearer token
+//!   from the configured provider key.
+//! - Stark's `ChatMessage` carries no cache hints or `toolChoice`, so
+//!   `cachePoint` markers and `toolConfig.toolChoice` are omitted. `topP`,
+//!   `topK` and `stopSequences` are not represented by `ProviderSession`.
+//!   `ImagePart` carries no separate MIME/filename pair, so S3 audio/video
+//!   references and per-tool-result error status are not represented.
+//! - `ProviderEvent` has no `tool-input-error` event; malformed/partial tool
+//!   input still finalizes with its raw JSON text and the core tool parser
+//!   reports the error when the call runs.
+//! - Generated media output events are not represented by `ProviderEvent`.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::LazyLock;
+
+use base64::Engine as _;
+use regex::Regex;
+use serde_json::{Map, Value, json};
+
+use crate::{
+    ChatMessage, ProviderConfig, ProviderError, ProviderEvent, ProviderProtocol, ProviderSession,
+    Usage, js_json, wrap_system_update,
+};
+
+const THINKING_BINDING_BETA: &str = "thinking-binding-controls-2026-08-01";
+const MIN_THINKING_BUDGET: f64 = 1024.0;
+
+fn invalid_request(message: impl Into<String>) -> ProviderError {
+    ProviderError::HttpStatus {
+        status: 400,
+        body: message.into(),
+        retry_after: None,
+    }
+}
+
+fn stream_error(message: impl Into<String>) -> ProviderError {
+    ProviderError::Stream {
+        message: message.into(),
+        retry_after: None,
+    }
+}
+
+fn encode_uri_component(value: &str) -> String {
+    let mut output = String::new();
+    for byte in value.as_bytes() {
+        match byte {
+            b'A'..=b'Z'
+            | b'a'..=b'z'
+            | b'0'..=b'9'
+            | b'-'
+            | b'_'
+            | b'.'
+            | b'!'
+            | b'~'
+            | b'*'
+            | b'\''
+            | b'('
+            | b')' => output.push(*byte as char),
+            _ => output.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    output
+}
+
+pub(crate) fn endpoint(config: &ProviderConfig) -> String {
+    let base = config.base_url.trim_end_matches('/');
+    if base.ends_with("/converse-stream") {
+        return base.to_string();
+    }
+    format!(
+        "{base}/model/{}/converse-stream",
+        encode_uri_component(config.model.trim())
+    )
+}
+
+pub(crate) fn headers(
+    config: &ProviderConfig,
+    session: Option<ProviderSession<'_>>,
+) -> Vec<(&'static str, String)> {
+    let mut headers = vec![("content-type", "application/json".to_string())];
+    headers.extend(crate::session_headers(config, session));
+    headers
+}
+
+// =============================================================================
+// Request body
+// =============================================================================
+
+pub(crate) struct RequestBody<'a> {
+    pub config: &'a ProviderConfig,
+    pub messages: &'a [ChatMessage],
+    /// Projected model-facing tool specs (OpenAI Chat function shape).
+    pub tools: &'a [Value],
+    pub temperature: f64,
+    pub effort: Option<&'a str>,
+    pub max_output_tokens: Option<u64>,
+    /// Resolved upstream model `native` provider options.
+    pub native: Option<&'a Value>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ParsedOptions {
+    thinking: Option<Map<String, Value>>,
+    effort: Option<String>,
+    service_tier: Option<String>,
+    output_format: Option<ParsedOutputFormat>,
+    guardrail: Option<Value>,
+    request_metadata: Option<Value>,
+    extra_fields: Map<String, Value>,
+}
+
+#[derive(Clone, Debug)]
+struct ParsedOutputFormat {
+    kind: String,
+    schema: Value,
+    name: Option<String>,
+    description: Option<String>,
+}
+
+fn parse_thinking(value: &Value) -> Result<Map<String, Value>, ProviderError> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| invalid_request("Bedrock Converse thinking must be an object"))?;
+    let kind = object
+        .get("type")
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid_request("Bedrock Converse thinking.type must be a string"))?;
+    let mut output = Map::new();
+    output.insert("type".to_string(), json!(kind));
+    match kind {
+        "enabled" => {
+            let budget = object
+                .get("budgetTokens")
+                .and_then(Value::as_number)
+                .cloned()
+                .ok_or_else(|| {
+                    invalid_request(
+                        "Bedrock Converse thinking of type enabled requires numeric budgetTokens",
+                    )
+                })?;
+            output.insert("budget_tokens".to_string(), Value::Number(budget));
+        }
+        "adaptive" => {
+            if let Some(display) = object.get("display") {
+                if !display.is_string() {
+                    return Err(invalid_request(
+                        "Bedrock Converse thinking.display must be a string",
+                    ));
+                }
+                output.insert("display".to_string(), display.clone());
+            }
+        }
+        "disabled" => {}
+        other => {
+            return Err(invalid_request(format!(
+                "Bedrock Converse thinking.type must be enabled, adaptive or disabled, got '{other}'"
+            )));
+        }
+    }
+    Ok(output)
+}
+
+fn parse_output_format(value: &Value) -> Result<ParsedOutputFormat, ProviderError> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| invalid_request("Bedrock Converse outputFormat must be an object"))?;
+    let kind = object
+        .get("type")
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid_request("Bedrock Converse outputFormat.type must be a string"))?
+        .to_string();
+    let schema = object
+        .get("schema")
+        .filter(|value| value.is_object())
+        .cloned()
+        .ok_or_else(|| invalid_request("Bedrock Converse outputFormat.schema must be an object"))?;
+    let field = |name: &str| -> Result<Option<String>, ProviderError> {
+        match object.get(name) {
+            None => Ok(None),
+            Some(Value::String(value)) => Ok(Some(value.clone())),
+            Some(_) => Err(invalid_request(format!(
+                "Bedrock Converse outputFormat.{name} must be a string"
+            ))),
+        }
+    };
+    let name = field("name")?;
+    let description = field("description")?;
+    Ok(ParsedOutputFormat {
+        kind,
+        schema,
+        name,
+        description,
+    })
+}
+
+fn parse_guardrail(value: &Value) -> Result<Value, ProviderError> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| invalid_request("Bedrock Converse guardrail must be an object"))?;
+    let identifier = object
+        .get("identifier")
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid_request("Bedrock Converse guardrail.identifier must be a string"))?;
+    let version = object
+        .get("version")
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid_request("Bedrock Converse guardrail.version must be a string"))?;
+    let mut output = Map::new();
+    output.insert("guardrailIdentifier".to_string(), json!(identifier));
+    output.insert("guardrailVersion".to_string(), json!(version));
+    if let Some(trace) = object.get("trace") {
+        if !trace.is_string() {
+            return Err(invalid_request(
+                "Bedrock Converse guardrail.trace must be a string",
+            ));
+        }
+        output.insert("trace".to_string(), trace.clone());
+    }
+    if let Some(mode) = object.get("streamProcessingMode") {
+        if !mode.is_string() {
+            return Err(invalid_request(
+                "Bedrock Converse guardrail.streamProcessingMode must be a string",
+            ));
+        }
+        output.insert("streamProcessingMode".to_string(), mode.clone());
+    }
+    Ok(Value::Object(output))
+}
+
+fn parse_request_metadata(value: &Value) -> Result<Value, ProviderError> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| invalid_request("Bedrock Converse requestMetadata must be an object"))?;
+    for (key, value) in object {
+        if !value.is_string() {
+            return Err(invalid_request(format!(
+                "Bedrock Converse requestMetadata.{key} must be a string"
+            )));
+        }
+    }
+    Ok(Value::Object(object.clone()))
+}
+
+fn parse_native_options(native: Option<&Value>) -> Result<ParsedOptions, ProviderError> {
+    let mut parsed = ParsedOptions::default();
+    let Some(native) = native else {
+        return Ok(parsed);
+    };
+    let object = native
+        .as_object()
+        .ok_or_else(|| invalid_request("Bedrock Converse provider options must be an object"))?;
+    const KNOWN: [&str; 6] = [
+        "thinking",
+        "effort",
+        "serviceTier",
+        "outputFormat",
+        "guardrail",
+        "requestMetadata",
+    ];
+    for (key, value) in object {
+        if !KNOWN.contains(&key.as_str()) {
+            parsed.extra_fields.insert(key.clone(), value.clone());
+        }
+    }
+    if let Some(thinking) = object.get("thinking") {
+        parsed.thinking = Some(parse_thinking(thinking)?);
+    }
+    if let Some(effort) = object.get("effort") {
+        let Some(effort) = effort.as_str() else {
+            return Err(invalid_request("Bedrock Converse effort must be a string"));
+        };
+        parsed.effort = Some(effort.to_string());
+    }
+    if let Some(service_tier) = object.get("serviceTier") {
+        let Some(service_tier) = service_tier.as_str() else {
+            return Err(invalid_request(
+                "Bedrock Converse serviceTier must be a string",
+            ));
+        };
+        parsed.service_tier = Some(service_tier.to_string());
+    }
+    if let Some(output_format) = object.get("outputFormat") {
+        parsed.output_format = Some(parse_output_format(output_format)?);
+    }
+    if let Some(guardrail) = object.get("guardrail") {
+        parsed.guardrail = Some(parse_guardrail(guardrail)?);
+    }
+    if let Some(request_metadata) = object.get("requestMetadata") {
+        parsed.request_metadata = Some(parse_request_metadata(request_metadata)?);
+    }
+    Ok(parsed)
+}
+
+#[derive(Clone, Debug)]
+struct ClaudeInfo {
+    major: u32,
+    minor: u32,
+}
+
+static CLAUDE_VERSION: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?:^|[./])claude-(?P<family>[a-z]+)-(?P<major>\d+)(?:[.-](?P<minor>\d{1,2}))?(?:$|[-:@])",
+    )
+    .expect("valid Bedrock Claude version regex")
+});
+
+fn claude_info(model_id: &str) -> Option<ClaudeInfo> {
+    let lowered = model_id.to_lowercase();
+    let captures = CLAUDE_VERSION.captures(&lowered)?;
+    Some(ClaudeInfo {
+        major: captures.name("major")?.as_str().parse().ok()?,
+        minor: captures
+            .name("minor")
+            .and_then(|value| value.as_str().parse().ok())
+            .unwrap_or(0),
+    })
+}
+
+fn claude_at_least(model_id: &str, major: u32, minor: u32) -> bool {
+    claude_info(model_id)
+        .is_some_and(|info| info.major > major || (info.major == major && info.minor >= minor))
+}
+
+fn supports_adaptive_thinking(model_id: &str) -> bool {
+    claude_at_least(model_id, 4, 6)
+}
+
+fn supports_thinking_block_binding(model_id: &str) -> bool {
+    claude_at_least(model_id, 5, 1)
+}
+
+fn is_thinking_off(thinking: Option<&Map<String, Value>>) -> bool {
+    thinking
+        .and_then(|thinking| thinking.get("type"))
+        .and_then(Value::as_str)
+        .is_some_and(|kind| matches!(kind, "disabled" | "between_tools"))
+}
+
+fn fit_thinking_budget(budget: &mut Value, max_tokens: Option<u64>) {
+    let Some(max_tokens) = max_tokens else {
+        return;
+    };
+    let Some(value) = budget.as_f64() else {
+        return;
+    };
+    let maximum = max_tokens as f64;
+    if value > maximum / 2.0 {
+        let fitted = (maximum / 2.0).floor().max(MIN_THINKING_BUDGET);
+        *budget = json!(fitted as u64);
+    }
+}
+
+static NOVA2_MODEL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\bamazon\.nova-2-").expect("valid Bedrock Nova 2 regex"));
+
+fn is_nova2(model_id: &str) -> bool {
+    NOVA2_MODEL.is_match(model_id)
+}
+
+fn effort_fields(model_id: &str, effort: &str) -> Map<String, Value> {
+    let mut fields = Map::new();
+    if model_id.contains("anthropic") {
+        fields.insert("output_config".to_string(), json!({"effort": effort}));
+    } else if model_id.contains("openai.gpt-oss") {
+        fields.insert("reasoning_effort".to_string(), json!(effort));
+    } else if model_id.contains("openai.") || model_id.contains("xai.") {
+        fields.insert("reasoning".to_string(), json!({"effort": effort}));
+    } else {
+        fields.insert(
+            "reasoningConfig".to_string(),
+            json!({"type": "enabled", "maxReasoningEffort": effort}),
+        );
+    }
+    fields
+}
+
+fn normalize_tool_name(name: &str) -> String {
+    let mut normalized: String = name
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || character == '_' || character == '-' {
+                character
+            } else {
+                '_'
+            }
+        })
+        .take(64)
+        .collect();
+    if normalized.is_empty() {
+        normalized.push('_');
+    }
+    normalized
+}
+
+fn remove_empty_tool_input_keys(input: &Value) -> Value {
+    match input {
+        Value::Array(items) => {
+            Value::Array(items.iter().map(remove_empty_tool_input_keys).collect())
+        }
+        Value::Object(object) => Value::Object(
+            object
+                .iter()
+                .filter(|(key, _)| !key.is_empty())
+                .map(|(key, value)| (key.clone(), remove_empty_tool_input_keys(value)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+fn mistral_id_valid(id: &str) -> bool {
+    id.len() == 9
+        && id
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric())
+}
+
+fn fnv_base36(seed: u32, value: &str) -> String {
+    let mut result = seed;
+    for unit in value.encode_utf16() {
+        result = (result ^ unit as u32).wrapping_mul(16_777_619);
+    }
+    let mut digits = Vec::new();
+    let mut remaining = result;
+    if remaining == 0 {
+        digits.push('0');
+    }
+    while remaining > 0 {
+        let digit = (remaining % 36) as u8;
+        digits.push(if digit < 10 {
+            (b'0' + digit) as char
+        } else {
+            (b'a' + digit - 10) as char
+        });
+        remaining /= 36;
+    }
+    let mut padded: String = digits.into_iter().rev().collect();
+    while padded.len() < 7 {
+        padded.insert(0, '0');
+    }
+    padded
+}
+
+fn mistral_id_hash(value: &str) -> String {
+    let combined = format!(
+        "{}{}",
+        fnv_base36(2_166_132_261, value),
+        fnv_base36(2_246_822_519, value)
+    );
+    let chars: Vec<char> = combined.chars().collect();
+    if chars.len() <= 9 {
+        combined
+    } else {
+        chars[chars.len() - 9..].iter().collect()
+    }
+}
+struct ToolIdNormalizer {
+    mistral: bool,
+    used: HashSet<String>,
+    normalized: HashMap<String, String>,
+}
+
+impl ToolIdNormalizer {
+    fn new(messages: &[ChatMessage], model_id: &str) -> Self {
+        let mistral = model_id.contains("mistral.");
+        let mut used = HashSet::new();
+        if mistral {
+            for message in messages {
+                if let Some(calls) = &message.tool_calls {
+                    for call in calls {
+                        if mistral_id_valid(&call.id) {
+                            used.insert(call.id.clone());
+                        }
+                    }
+                }
+                if let Some(id) = &message.tool_call_id
+                    && mistral_id_valid(id)
+                {
+                    used.insert(id.clone());
+                }
+            }
+        }
+        Self {
+            mistral,
+            used,
+            normalized: HashMap::new(),
+        }
+    }
+
+    fn normalize(&mut self, id: &str) -> String {
+        if !self.mistral || mistral_id_valid(id) {
+            return id.to_string();
+        }
+        if let Some(existing) = self.normalized.get(id) {
+            return existing.clone();
+        }
+        let mut attempt = 0u32;
+        let mut candidate = mistral_id_hash(id);
+        while self.used.contains(&candidate) {
+            attempt = attempt.saturating_add(1);
+            candidate = mistral_id_hash(&format!("{id}:{attempt}"));
+        }
+        self.used.insert(candidate.clone());
+        self.normalized.insert(id.to_string(), candidate.clone());
+        candidate
+    }
+}
+
+fn data_url_mime(url: &str) -> Option<String> {
+    let rest = url.trim().strip_prefix("data:")?;
+    let (header, _) = rest.split_once(',')?;
+    let mime = header.split(';').next()?.trim();
+    (!mime.is_empty()).then(|| mime.to_ascii_lowercase())
+}
+
+fn decode_inline_media(url: &str) -> Result<(String, String), ProviderError> {
+    let raw = url.trim();
+    let Some(rest) = raw.strip_prefix("data:") else {
+        return Err(invalid_request(
+            "Bedrock Converse requires inline media (bytes or base64); url sources must be materialized first",
+        ));
+    };
+    let Some((header, data)) = rest.split_once(',') else {
+        return Err(invalid_request(
+            "Bedrock Converse requires inline media (bytes or base64); url sources must be materialized first",
+        ));
+    };
+    let mut parts = header.split(';');
+    let mime = parts.next().unwrap_or_default().trim();
+    let base64 = parts.any(|part| part.eq_ignore_ascii_case("base64"));
+    if mime.is_empty() || !base64 {
+        return Err(invalid_request(
+            "Bedrock Converse requires inline media (bytes or base64); url sources must be materialized first",
+        ));
+    }
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .map_err(|_| invalid_request("Bedrock Converse media data must be valid base64"))?;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(decoded);
+    Ok((mime.to_ascii_lowercase(), encoded))
+}
+
+fn image_format(mime: &str) -> Option<&'static str> {
+    match mime {
+        "image/png" => Some("png"),
+        "image/jpeg" | "image/jpg" => Some("jpeg"),
+        "image/gif" => Some("gif"),
+        "image/webp" => Some("webp"),
+        _ => None,
+    }
+}
+
+fn audio_format(mime: &str) -> Option<&'static str> {
+    match mime {
+        "audio/mpeg" | "audio/mp3" => Some("mp3"),
+        "audio/wav" | "audio/x-wav" | "audio/wave" | "audio/vnd.wave" => Some("wav"),
+        "audio/opus" => Some("opus"),
+        "audio/aac" => Some("aac"),
+        "audio/x-aac" => Some("x-aac"),
+        "audio/flac" | "audio/x-flac" => Some("flac"),
+        "audio/mp4" => Some("mp4"),
+        "audio/ogg" => Some("ogg"),
+        "audio/mkv" => Some("mkv"),
+        "audio/mka" | "audio/x-matroska" => Some("mka"),
+        "audio/m4a" | "audio/x-m4a" => Some("m4a"),
+        "audio/mpga" => Some("mpga"),
+        "audio/pcm" => Some("pcm"),
+        "audio/webm" => Some("webm"),
+        _ => None,
+    }
+}
+
+fn video_format(mime: &str) -> Option<&'static str> {
+    match mime {
+        "video/x-matroska" => Some("mkv"),
+        "video/quicktime" => Some("mov"),
+        "video/mp4" => Some("mp4"),
+        "video/webm" => Some("webm"),
+        "video/x-flv" => Some("flv"),
+        "video/mpeg" => Some("mpeg"),
+        "video/mpg" => Some("mpg"),
+        "video/x-ms-wmv" => Some("wmv"),
+        "video/3gpp" => Some("three_gp"),
+        _ => None,
+    }
+}
+
+fn document_format(mime: &str) -> Option<&'static str> {
+    match mime {
+        "application/pdf" => Some("pdf"),
+        "text/csv" => Some("csv"),
+        "application/msword" => Some("doc"),
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => Some("docx"),
+        "application/vnd.ms-excel" => Some("xls"),
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => Some("xlsx"),
+        "text/html" => Some("html"),
+        "text/plain" => Some("txt"),
+        "text/markdown" => Some("md"),
+        _ => None,
+    }
+}
+
+fn document_name(filename: Option<&str>, names: &mut HashSet<String>) -> String {
+    let raw = filename.unwrap_or_default();
+    let without_extension = match raw.rfind('.') {
+        Some(index) if !raw[index..].contains('/') => &raw[..index],
+        _ => raw,
+    };
+    let replaced: String = without_extension
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric()
+                || matches!(character, ' ' | '(' | ')' | '[' | ']' | '-')
+            {
+                character
+            } else {
+                ' '
+            }
+        })
+        .collect();
+    let collapsed = replaced.split_whitespace().collect::<Vec<_>>().join(" ");
+    let truncated: String = collapsed.chars().take(200).collect();
+    let base = truncated.trim();
+    let base = if base.is_empty() { "document" } else { base };
+    let mut name = base.to_string();
+    let mut index = 2usize;
+    while names.contains(&name) {
+        let suffix = format!(" {index}");
+        let max_base = 200usize.saturating_sub(suffix.len());
+        let head: String = base.chars().take(max_base).collect();
+        name = format!("{}{}", head.trim_end(), suffix);
+        index += 1;
+    }
+    names.insert(name.clone());
+    name
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MediaKind {
+    Image,
+    Audio,
+    Video,
+    Document,
+}
+
+fn lower_media(
+    url: &str,
+    filename: Option<&str>,
+    document_names: &mut HashSet<String>,
+) -> Result<(Vec<Value>, MediaKind), ProviderError> {
+    let raw = url.trim();
+    if raw.starts_with("s3://") {
+        return Err(invalid_request(
+            "Bedrock Converse requires inline media (bytes or base64); url sources must be materialized first",
+        ));
+    }
+    let (mime, bytes) = decode_inline_media(raw)?;
+    if let Some(format) = image_format(&mime) {
+        return Ok((
+            vec![json!({"image": {"format": format, "source": {"bytes": bytes}}})],
+            MediaKind::Image,
+        ));
+    }
+    if mime.starts_with("image/") {
+        return Err(invalid_request(format!(
+            "Bedrock Converse does not support image media type {mime}"
+        )));
+    }
+    let audio_mime = mime.split(';').next().unwrap_or_default().trim();
+    if let Some(format) = audio_format(audio_mime) {
+        return Ok((
+            vec![json!({"audio": {"format": format, "source": {"bytes": bytes}}})],
+            MediaKind::Audio,
+        ));
+    }
+    if let Some(format) = video_format(&mime) {
+        return Ok((
+            vec![json!({"video": {"format": format, "source": {"bytes": bytes}}})],
+            MediaKind::Video,
+        ));
+    }
+    if let Some(format) = document_format(&mime) {
+        let name = document_name(filename, document_names);
+        let mut blocks = Vec::new();
+        if let Some(original) = filename
+            && original != name
+        {
+            let original_json = serde_json::to_string(original).unwrap_or_default();
+            let name_json = serde_json::to_string(&name).unwrap_or_default();
+            blocks.push(json!({
+                "text": format!("Attached file {original_json} has document label {name_json}.")
+            }));
+        }
+        blocks.push(json!({
+            "document": {
+                "format": format,
+                "name": name,
+                "source": {"bytes": bytes}
+            }
+        }));
+        return Ok((blocks, MediaKind::Document));
+    }
+    Err(invalid_request(format!(
+        "Bedrock Converse does not support media type {}",
+        mime
+    )))
+}
+
+fn push_user_content(messages: &mut Vec<Value>, content: Vec<Value>) {
+    if content.is_empty() {
+        return;
+    }
+    if let Some(previous) = messages.last_mut()
+        && previous.get("role").and_then(Value::as_str) == Some("user")
+        && let Some(existing) = previous.get_mut("content").and_then(Value::as_array_mut)
+    {
+        existing.extend(content);
+        return;
+    }
+    messages.push(json!({"role": "user", "content": content}));
+}
+
+fn user_text_block(text: &str) -> Option<Value> {
+    (!text.trim().is_empty()).then(|| json!({"text": text}))
+}
+
+pub(crate) fn build_body(input: &RequestBody<'_>) -> Result<Value, ProviderError> {
+    let options = parse_native_options(input.native)?;
+    let model = input.config.model.as_str();
+    let metadata_key = crate::metadata_key(ProviderProtocol::BedrockConverse, input.config);
+    let session_effort = input
+        .effort
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("inherit"));
+    let effective_effort = options
+        .effort
+        .clone()
+        .or_else(|| session_effort.map(str::to_string));
+    let high_reasoning_config = options
+        .extra_fields
+        .get("reasoningConfig")
+        .and_then(|value| value.get("maxReasoningEffort"))
+        .and_then(Value::as_str)
+        == Some("high");
+    let max_tokens = if is_nova2(model)
+        && (effective_effort.as_deref() == Some("high") || high_reasoning_config)
+    {
+        None
+    } else {
+        input.max_output_tokens
+    };
+
+    let mut thinking = options.thinking.clone();
+    if thinking.is_none() && effective_effort.is_some() && supports_adaptive_thinking(model) {
+        let mut adaptive = Map::new();
+        adaptive.insert("type".to_string(), json!("adaptive"));
+        thinking = Some(adaptive);
+    }
+    if let Some(thinking) = &mut thinking
+        && thinking.get("type").and_then(Value::as_str) == Some("enabled")
+        && let Some(budget) = thinking.get_mut("budget_tokens")
+    {
+        fit_thinking_budget(budget, max_tokens);
+    }
+    if !is_thinking_off(thinking.as_ref()) && supports_thinking_block_binding(model) {
+        let fields = thinking.get_or_insert_with(|| {
+            let mut adaptive = Map::new();
+            adaptive.insert("type".to_string(), json!("adaptive"));
+            adaptive
+        });
+        fields.insert(
+            "block_binding".to_string(),
+            json!({"prefix_mismatch_behavior": "drop_block"}),
+        );
+    }
+    let binding = thinking
+        .as_ref()
+        .is_some_and(|fields| fields.contains_key("block_binding"));
+
+    let mut additional = options.extra_fields.clone();
+    if let Some(thinking) = &thinking {
+        additional.insert("thinking".to_string(), Value::Object(thinking.clone()));
+    }
+    if let Some(effort) = &effective_effort {
+        for (key, value) in effort_fields(model, effort) {
+            additional.insert(key, value);
+        }
+    }
+    if binding {
+        additional.insert("anthropic_beta".to_string(), json!([THINKING_BINDING_BETA]));
+    }
+
+    let tool_config = if input.tools.is_empty() {
+        None
+    } else {
+        let tools: Vec<Value> = input
+            .tools
+            .iter()
+            .filter_map(|tool| {
+                let function = tool.get("function")?;
+                let name = function.get("name").and_then(Value::as_str)?;
+                let description = function
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let input_schema = function
+                    .get("parameters")
+                    .cloned()
+                    .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
+                let mut spec = Map::new();
+                spec.insert("name".to_string(), json!(name));
+                if !description.trim().is_empty() {
+                    spec.insert("description".to_string(), json!(description));
+                }
+                spec.insert("inputSchema".to_string(), json!({"json": input_schema}));
+                Some(json!({"toolSpec": Value::Object(spec)}))
+            })
+            .collect();
+        (!tools.is_empty()).then_some(json!({"tools": tools}))
+    };
+
+    let keep_tool_images_inline =
+        model.contains("anthropic.claude-") || model.contains("amazon.nova-");
+    let mut id_normalizer = ToolIdNormalizer::new(input.messages, model);
+    let mut document_names = HashSet::new();
+    let mut system: Vec<Value> = Vec::new();
+    let mut messages: Vec<Value> = Vec::new();
+    let mut pending_media: Vec<Value> = Vec::new();
+    let mut pending_media_kind: Option<MediaKind> = None;
+
+    let flush_media =
+        |messages: &mut Vec<Value>, pending: &mut Vec<Value>, kind: &mut Option<MediaKind>| {
+            if pending.is_empty() {
+                *kind = None;
+                return;
+            }
+            if let Some(previous) = messages.last_mut()
+                && previous.get("role").and_then(Value::as_str) == Some("user")
+                && let Some(content) = previous.get_mut("content").and_then(Value::as_array_mut)
+            {
+                content.append(pending);
+            }
+            pending.clear();
+            *kind = None;
+        };
+
+    for (index, message) in input.messages.iter().enumerate() {
+        if message.role != "tool" {
+            flush_media(&mut messages, &mut pending_media, &mut pending_media_kind);
+        }
+        match message.role.as_str() {
+            "system" if index == 0 => {
+                let text = message.content.clone().unwrap_or_default();
+                if !text.trim().is_empty() {
+                    system.push(json!({"text": text}));
+                }
+            }
+            "system" => {
+                let text = wrap_system_update(&message.content.clone().unwrap_or_default());
+                push_user_content(&mut messages, vec![json!({"text": text})]);
+            }
+            "user" => {
+                let mut content = Vec::new();
+                let mut text = message.content.clone().unwrap_or_default();
+                for image in &message.images {
+                    if !image.note.is_empty()
+                        && data_url_mime(&image.url).is_some_and(|mime| mime.starts_with("image/"))
+                    {
+                        if !text.is_empty() {
+                            text.push('\n');
+                        }
+                        text.push_str("- ");
+                        text.push_str(&image.note);
+                    }
+                }
+                if let Some(block) = user_text_block(&text) {
+                    content.push(block);
+                }
+                for image in &message.images {
+                    let mime = data_url_mime(&image.url);
+                    let filename = (!image.note.is_empty()
+                        && mime
+                            .as_deref()
+                            .is_some_and(|mime| !mime.starts_with("image/")))
+                    .then_some(image.note.as_str());
+                    let (blocks, _) = lower_media(&image.url, filename, &mut document_names)?;
+                    content.extend(blocks);
+                }
+                if !content.is_empty() {
+                    push_user_content(&mut messages, content);
+                }
+            }
+            "assistant" => {
+                let mut content = Vec::new();
+                for part in &message.reasoning {
+                    let native = part
+                        .can_replay(input.config, &metadata_key)
+                        .then_some(part.native.as_ref())
+                        .flatten();
+                    let signature = native
+                        .and_then(|native| native.get("signature"))
+                        .and_then(Value::as_str);
+                    let redacted = native
+                        .and_then(|native| native.get("redactedData"))
+                        .and_then(Value::as_str);
+                    if signature.is_none()
+                        && let Some(redacted) = redacted
+                    {
+                        content.push(json!({
+                            "reasoningContent": {"redactedContent": redacted}
+                        }));
+                        continue;
+                    }
+                    let Some(signature) = signature else {
+                        continue;
+                    };
+                    if signature.trim().is_empty() {
+                        continue;
+                    }
+                    content.push(json!({
+                        "reasoningContent": {
+                            "reasoningText": {"text": part.text, "signature": signature}
+                        }
+                    }));
+                }
+                if let Some(text) = message.content.as_deref()
+                    && let Some(block) = user_text_block(text)
+                {
+                    content.push(block);
+                }
+                if let Some(calls) = &message.tool_calls {
+                    for call in calls {
+                        let arguments = call.function.arguments.trim();
+                        let input_value = if arguments.is_empty() {
+                            json!({})
+                        } else {
+                            serde_json::from_str::<Value>(arguments).unwrap_or_else(|_| json!({}))
+                        };
+                        let input_value = remove_empty_tool_input_keys(&input_value);
+                        let id = id_normalizer.normalize(&call.id);
+                        content.push(json!({
+                            "toolUse": {
+                                "toolUseId": id,
+                                "name": normalize_tool_name(&call.function.name),
+                                "input": input_value
+                            }
+                        }));
+                    }
+                }
+                if !content.is_empty() {
+                    messages.push(json!({"role": "assistant", "content": content}));
+                }
+            }
+            "tool" => {
+                let raw_id = message.tool_call_id.as_deref().unwrap_or_default();
+                let id = id_normalizer.normalize(raw_id);
+                let text = message.content.clone().unwrap_or_default();
+                let mut result_content: Vec<Value> = Vec::new();
+                let mut hoisted_any = false;
+                if !text.is_empty() || message.images.is_empty() {
+                    let text = if text.is_empty() {
+                        "(no tool output)".to_string()
+                    } else {
+                        text
+                    };
+                    result_content.push(json!({"text": text}));
+                }
+                for image in &message.images {
+                    let (blocks, kind) = lower_media(&image.url, None, &mut document_names)?;
+                    for block in blocks {
+                        let is_media = block.get("image").is_some()
+                            || block.get("audio").is_some()
+                            || block.get("video").is_some();
+                        if is_media && matches!(kind, MediaKind::Audio | MediaKind::Video)
+                            || (kind == MediaKind::Image && !keep_tool_images_inline)
+                        {
+                            pending_media.push(block);
+                            hoisted_any = true;
+                            pending_media_kind = Some(match pending_media_kind {
+                                Some(MediaKind::Audio) => MediaKind::Audio,
+                                Some(MediaKind::Video) => MediaKind::Video,
+                                _ => kind,
+                            });
+                        } else {
+                            result_content.push(block);
+                        }
+                    }
+                }
+                if result_content.is_empty() && hoisted_any {
+                    let placeholder = match pending_media_kind {
+                        Some(MediaKind::Audio) => "Audio retrieved.",
+                        Some(MediaKind::Video) => "Video retrieved.",
+                        _ => "See attached image.",
+                    };
+                    result_content.push(json!({"text": placeholder}));
+                }
+                push_user_content(
+                    &mut messages,
+                    vec![json!({
+                        "toolResult": {
+                            "toolUseId": id,
+                            "content": result_content,
+                            "status": "success"
+                        }
+                    })],
+                );
+            }
+            _ => {}
+        }
+    }
+    flush_media(&mut messages, &mut pending_media, &mut pending_media_kind);
+
+    let mut body = Map::new();
+    body.insert("modelId".to_string(), json!(model));
+    body.insert("messages".to_string(), Value::Array(messages));
+    if !system.is_empty() {
+        body.insert("system".to_string(), Value::Array(system));
+    }
+    let mut inference = Map::new();
+    if let Some(max_tokens) = max_tokens {
+        inference.insert("maxTokens".to_string(), json!(max_tokens));
+    }
+    let temperature =
+        if input.temperature.fract() == 0.0 && input.temperature.abs() <= 9_007_199_254_740_992.0 {
+            json!(input.temperature as i64)
+        } else {
+            json!(input.temperature)
+        };
+    inference.insert("temperature".to_string(), temperature);
+    body.insert("inferenceConfig".to_string(), Value::Object(inference));
+    if let Some(tool_config) = tool_config {
+        body.insert("toolConfig".to_string(), tool_config);
+    }
+    if !additional.is_empty() {
+        body.insert(
+            "additionalModelRequestFields".to_string(),
+            Value::Object(additional),
+        );
+    }
+    if let Some(service_tier) = options.service_tier {
+        body.insert("serviceTier".to_string(), json!({"type": service_tier}));
+    }
+    if let Some(guardrail) = options.guardrail {
+        body.insert("guardrailConfig".to_string(), guardrail);
+    }
+    if let Some(format) = options.output_format {
+        let mut schema = Map::new();
+        schema.insert("schema".to_string(), json!(js_json(&format.schema)));
+        if let Some(name) = format.name {
+            schema.insert("name".to_string(), json!(name));
+        }
+        if let Some(description) = format.description {
+            schema.insert("description".to_string(), json!(description));
+        }
+        body.insert(
+            "outputConfig".to_string(),
+            json!({
+                "textFormat": {
+                    "type": format.kind,
+                    "structure": {"jsonSchema": Value::Object(schema)}
+                }
+            }),
+        );
+    }
+    if let Some(request_metadata) = options.request_metadata {
+        body.insert("requestMetadata".to_string(), request_metadata);
+    }
+    Ok(Value::Object(body))
+}
+
+// =============================================================================
+// AWS event-stream framing
+// =============================================================================
+
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for byte in data {
+        crc ^= *byte as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn prelude_crc_error(detail: &str) -> ProviderError {
+    stream_error(format!(
+        "Failed to decode Bedrock Converse event-stream frame: {detail}"
+    ))
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct EventStreamFrame {
+    pub message_type: String,
+    pub event_type: Option<String>,
+    pub error_code: Option<String>,
+    pub error_message: Option<String>,
+    pub payload: Vec<u8>,
+}
+
+fn decode_headers(bytes: &[u8]) -> Result<Vec<(String, String)>, ProviderError> {
+    let mut headers = Vec::new();
+    let mut position = 0usize;
+    while position < bytes.len() {
+        let name_len = bytes[position] as usize;
+        position += 1;
+        if position + name_len > bytes.len() {
+            return Err(prelude_crc_error("truncated header name"));
+        }
+        let name = std::str::from_utf8(&bytes[position..position + name_len])
+            .map_err(|_| prelude_crc_error("invalid header name UTF-8"))?
+            .to_string();
+        position += name_len;
+        if position >= bytes.len() {
+            return Err(prelude_crc_error("truncated header type"));
+        }
+        let header_type = bytes[position];
+        position += 1;
+        let value = match header_type {
+            0 => Some("true".to_string()),
+            1 => Some("false".to_string()),
+            2 => {
+                if position + 1 > bytes.len() {
+                    return Err(prelude_crc_error("truncated byte header"));
+                }
+                let value = bytes[position] as i8;
+                position += 1;
+                Some(value.to_string())
+            }
+            3 => {
+                if position + 2 > bytes.len() {
+                    return Err(prelude_crc_error("truncated short header"));
+                }
+                let value = i16::from_be_bytes([bytes[position], bytes[position + 1]]);
+                position += 2;
+                Some(value.to_string())
+            }
+            4 => {
+                if position + 4 > bytes.len() {
+                    return Err(prelude_crc_error("truncated int header"));
+                }
+                let value = i32::from_be_bytes([
+                    bytes[position],
+                    bytes[position + 1],
+                    bytes[position + 2],
+                    bytes[position + 3],
+                ]);
+                position += 4;
+                Some(value.to_string())
+            }
+            5 => {
+                if position + 8 > bytes.len() {
+                    return Err(prelude_crc_error("truncated long header"));
+                }
+                let mut raw = [0u8; 8];
+                raw.copy_from_slice(&bytes[position..position + 8]);
+                position += 8;
+                Some(i64::from_be_bytes(raw).to_string())
+            }
+            6 => {
+                if position + 2 > bytes.len() {
+                    return Err(prelude_crc_error("truncated byte-array header"));
+                }
+                let len = u16::from_be_bytes([bytes[position], bytes[position + 1]]) as usize;
+                position += 2;
+                if position + len > bytes.len() {
+                    return Err(prelude_crc_error("truncated byte-array header value"));
+                }
+                position += len;
+                None
+            }
+            7 => {
+                if position + 2 > bytes.len() {
+                    return Err(prelude_crc_error("truncated string header"));
+                }
+                let len = u16::from_be_bytes([bytes[position], bytes[position + 1]]) as usize;
+                position += 2;
+                if position + len > bytes.len() {
+                    return Err(prelude_crc_error("truncated string header value"));
+                }
+                let value = std::str::from_utf8(&bytes[position..position + len])
+                    .map_err(|_| prelude_crc_error("invalid string header UTF-8"))?
+                    .to_string();
+                position += len;
+                Some(value)
+            }
+            8 => {
+                if position + 8 > bytes.len() {
+                    return Err(prelude_crc_error("truncated timestamp header"));
+                }
+                position += 8;
+                None
+            }
+            9 => {
+                if position + 16 > bytes.len() {
+                    return Err(prelude_crc_error("truncated uuid header"));
+                }
+                position += 16;
+                None
+            }
+            other => {
+                return Err(prelude_crc_error(&format!(
+                    "unknown header value type {other}"
+                )));
+            }
+        };
+        if let Some(value) = value {
+            headers.push((name, value));
+        }
+    }
+    Ok(headers)
+}
+
+fn decode_frame(frame: &[u8]) -> Result<EventStreamFrame, ProviderError> {
+    if frame.len() < 16 {
+        return Err(prelude_crc_error("frame is shorter than the minimum size"));
+    }
+    let total_length = u32::from_be_bytes([frame[0], frame[1], frame[2], frame[3]]) as usize;
+    let headers_length = u32::from_be_bytes([frame[4], frame[5], frame[6], frame[7]]) as usize;
+    if total_length != frame.len() {
+        return Err(prelude_crc_error("frame total length mismatch"));
+    }
+    let expected_prelude_crc = u32::from_be_bytes([frame[8], frame[9], frame[10], frame[11]]);
+    if crc32_ieee(&frame[..8]) != expected_prelude_crc {
+        return Err(prelude_crc_error("prelude CRC mismatch"));
+    }
+    let headers_end = 12usize
+        .checked_add(headers_length)
+        .ok_or_else(|| prelude_crc_error("headers length overflow"))?;
+    if headers_end + 4 > frame.len() {
+        return Err(prelude_crc_error("headers exceed frame length"));
+    }
+    let expected_message_crc =
+        u32::from_be_bytes(frame[frame.len() - 4..].try_into().unwrap_or([0; 4]));
+    if crc32_ieee(&frame[..frame.len() - 4]) != expected_message_crc {
+        return Err(prelude_crc_error("message CRC mismatch"));
+    }
+    let headers = decode_headers(&frame[12..headers_end])?;
+    let header_map: HashMap<&str, &str> = headers
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
+    let message_type = header_map
+        .get(":message-type")
+        .copied()
+        .unwrap_or_default()
+        .to_string();
+    let event_type = match message_type.as_str() {
+        "event" => header_map.get(":event-type").copied().map(str::to_string),
+        "exception" => header_map
+            .get(":exception-type")
+            .copied()
+            .map(str::to_string),
+        _ => None,
+    };
+    let error_code = header_map.get(":error-code").copied().map(str::to_string);
+    let error_message = header_map
+        .get(":error-message")
+        .copied()
+        .map(str::to_string);
+    Ok(EventStreamFrame {
+        message_type,
+        event_type,
+        error_code,
+        error_message,
+        payload: frame[headers_end..frame.len() - 4].to_vec(),
+    })
+}
+
+#[derive(Default)]
+pub(crate) struct EventStreamDecoder {
+    buffer: Vec<u8>,
+}
+
+impl EventStreamDecoder {
+    pub(crate) fn push(&mut self, chunk: &[u8]) -> Result<Vec<EventStreamFrame>, ProviderError> {
+        self.buffer.extend_from_slice(chunk);
+        let mut frames = Vec::new();
+        let mut offset = 0usize;
+        loop {
+            let remaining = &self.buffer[offset..];
+            if remaining.len() < 4 {
+                break;
+            }
+            let total_length =
+                u32::from_be_bytes([remaining[0], remaining[1], remaining[2], remaining[3]])
+                    as usize;
+            if total_length < 16 {
+                return Err(prelude_crc_error("frame total length is below minimum"));
+            }
+            if remaining.len() < total_length {
+                break;
+            }
+            frames.push(decode_frame(&remaining[..total_length])?);
+            offset += total_length;
+        }
+        if offset > 0 {
+            self.buffer.drain(..offset);
+        }
+        Ok(frames)
+    }
+
+    pub(crate) fn finish(&mut self) -> Result<(), ProviderError> {
+        if self.buffer.is_empty() {
+            return Ok(());
+        }
+        let remaining = self.buffer.len();
+        self.buffer.clear();
+        Err(stream_error(format!(
+            "Incomplete Bedrock Converse event-stream frame: {remaining} buffered bytes remain at end of stream"
+        )))
+    }
+}
+
+// =============================================================================
+// Stream parsing
+// =============================================================================
+
+#[derive(Clone, Debug)]
+enum Block {
+    Text,
+    Reasoning,
+    Tool {
+        id: String,
+        name: String,
+        raw: String,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct Finish {
+    reason: String,
+}
+
+pub(crate) struct BedrockStreamParser {
+    metadata_key: String,
+    blocks: BTreeMap<u64, Block>,
+    reasoning_signatures: BTreeMap<u64, String>,
+    reasoning_redacted: BTreeMap<u64, Vec<u8>>,
+    reasoning_data: BTreeMap<u64, String>,
+    finish: Option<Finish>,
+    usage: Option<Value>,
+    has_tool_calls: bool,
+    finished: bool,
+}
+
+impl BedrockStreamParser {
+    pub(crate) fn new(metadata_key: impl Into<String>) -> Self {
+        Self {
+            metadata_key: metadata_key.into(),
+            blocks: BTreeMap::new(),
+            reasoning_signatures: BTreeMap::new(),
+            reasoning_redacted: BTreeMap::new(),
+            reasoning_data: BTreeMap::new(),
+            finish: None,
+            usage: None,
+            has_tool_calls: false,
+            finished: false,
+        }
+    }
+
+    fn native_meta(&self, metadata: Value) -> Value {
+        json!({ self.metadata_key.clone(): metadata })
+    }
+
+    fn reasoning_end_native(&self, index: u64) -> Option<Value> {
+        if let Some(signature) = self.reasoning_signatures.get(&index)
+            && !signature.trim().is_empty()
+        {
+            return Some(self.native_meta(json!({"signature": signature})));
+        }
+        if let Some(bytes) = self.reasoning_redacted.get(&index) {
+            return Some(self.native_meta(json!({
+                "redactedData": base64::engine::general_purpose::STANDARD.encode(bytes)
+            })));
+        }
+        if let Some(data) = self.reasoning_data.get(&index) {
+            return Some(self.native_meta(json!({"redactedData": data})));
+        }
+        None
+    }
+
+    fn parse_payload(&self, frame: &EventStreamFrame) -> Result<Value, ProviderError> {
+        if frame.payload.is_empty() {
+            return Ok(json!({}));
+        }
+        let text = std::str::from_utf8(&frame.payload).map_err(|error| {
+            stream_error(format!(
+                "Failed to parse Bedrock Converse event-stream payload: {error}"
+            ))
+        })?;
+        let mut value: Value = serde_json::from_str(text).map_err(|error| {
+            stream_error(format!(
+                "Failed to parse Bedrock Converse event-stream payload: {error}"
+            ))
+        })?;
+        if let Some(object) = value.as_object_mut() {
+            object.remove("p");
+        }
+        Ok(value)
+    }
+
+    fn exception_error(&self, exception_type: &str, payload: &Value) -> ProviderError {
+        let details = payload.as_object();
+        let message = details
+            .and_then(|details| details.get("message"))
+            .and_then(Value::as_str)
+            .or_else(|| {
+                details
+                    .and_then(|details| details.get("originalMessage"))
+                    .and_then(Value::as_str)
+            })
+            .unwrap_or("Bedrock Converse stream error")
+            .to_string();
+        let original_status = details
+            .and_then(|details| details.get("originalStatusCode"))
+            .and_then(Value::as_u64)
+            .and_then(|status| u16::try_from(status).ok());
+        let status = original_status.or_else(|| {
+            let lowered = exception_type.to_ascii_lowercase();
+            if lowered.contains("throttl") {
+                Some(429)
+            } else if lowered.contains("validation") {
+                Some(400)
+            } else {
+                None
+            }
+        });
+        match status {
+            Some(status) => ProviderError::HttpStatus {
+                status,
+                body: message,
+                retry_after: None,
+            },
+            None => ProviderError::Stream {
+                message,
+                retry_after: None,
+            },
+        }
+    }
+
+    fn ensure_reasoning_start(
+        &mut self,
+        index: u64,
+        native: Option<Value>,
+        events: &mut Vec<ProviderEvent>,
+    ) {
+        if let std::collections::btree_map::Entry::Vacant(entry) = self.blocks.entry(index) {
+            entry.insert(Block::Reasoning);
+            events.push(ProviderEvent::ReasoningStart { native });
+        }
+    }
+
+    fn on_content_block_start(
+        &mut self,
+        object: &Map<String, Value>,
+    ) -> Result<Vec<ProviderEvent>, ProviderError> {
+        let Some(start) = object.get("start").and_then(Value::as_object) else {
+            return Ok(Vec::new());
+        };
+        let Some(tool_use) = start.get("toolUse").and_then(Value::as_object) else {
+            return Ok(Vec::new());
+        };
+        let Some(index) = object.get("contentBlockIndex").and_then(Value::as_u64) else {
+            return Err(stream_error(
+                "Bedrock Converse contentBlockStart is missing contentBlockIndex",
+            ));
+        };
+        let id = tool_use
+            .get("toolUseId")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let name = tool_use
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        self.blocks.insert(
+            index,
+            Block::Tool {
+                id: id.clone(),
+                name: name.clone(),
+                raw: String::new(),
+            },
+        );
+        Ok(vec![ProviderEvent::ToolCall {
+            index: index as usize,
+            id: Some(id),
+            name: Some(name),
+            arguments: None,
+        }])
+    }
+
+    fn on_content_block_delta(
+        &mut self,
+        object: &Map<String, Value>,
+    ) -> Result<Vec<ProviderEvent>, ProviderError> {
+        let Some(index) = object.get("contentBlockIndex").and_then(Value::as_u64) else {
+            return Err(stream_error(
+                "Bedrock Converse contentBlockDelta is missing contentBlockIndex",
+            ));
+        };
+        let Some(delta) = object.get("delta").and_then(Value::as_object) else {
+            return Ok(Vec::new());
+        };
+        let mut events = Vec::new();
+        if let Some(text) = delta.get("text") {
+            let Some(text) = text.as_str() else {
+                return Err(stream_error("Invalid Bedrock Converse text delta"));
+            };
+            if text.is_empty() {
+                return Ok(Vec::new());
+            }
+            if !matches!(self.blocks.get(&index), Some(Block::Text)) {
+                self.blocks.insert(index, Block::Text);
+                events.push(ProviderEvent::TextStart { native: None });
+            }
+            events.push(ProviderEvent::Text(text.to_string()));
+            return Ok(events);
+        }
+        if let Some(reasoning) = delta.get("reasoningContent") {
+            let Some(reasoning) = reasoning.as_object() else {
+                return Err(stream_error(
+                    "Invalid Bedrock Converse reasoningContent delta",
+                ));
+            };
+            let redacted_chunk = match reasoning.get("redactedContent") {
+                None => None,
+                Some(Value::String(encoded)) => {
+                    let bytes = base64::engine::general_purpose::STANDARD
+                        .decode(encoded)
+                        .map_err(|_| {
+                            stream_error(
+                                "Bedrock Converse reasoningContent.redactedContent contains invalid base64 data",
+                            )
+                        })?;
+                    Some(bytes)
+                }
+                Some(_) => {
+                    return Err(stream_error(
+                        "Bedrock Converse reasoningContent.redactedContent must be a string",
+                    ));
+                }
+            };
+            let signature = reasoning
+                .get("signature")
+                .and_then(Value::as_str)
+                .filter(|signature| !signature.is_empty());
+            let data = reasoning.get("data").and_then(Value::as_str);
+            let text = match reasoning.get("text") {
+                None => None,
+                Some(Value::String(text)) => Some(text.clone()),
+                Some(_) => {
+                    return Err(stream_error(
+                        "Invalid Bedrock Converse reasoningContent text",
+                    ));
+                }
+            };
+            if let Some(signature) = signature {
+                self.reasoning_signatures
+                    .insert(index, signature.to_string());
+            }
+            let has_redacted_chunk = redacted_chunk.is_some();
+            if let Some(chunk) = redacted_chunk {
+                self.reasoning_redacted
+                    .entry(index)
+                    .or_default()
+                    .extend(chunk);
+            } else if let Some(data) = data {
+                self.reasoning_redacted.remove(&index);
+                self.reasoning_data.insert(index, data.to_string());
+            }
+            let metadata = if let Some(signature) = signature {
+                Some(json!({"signature": signature}))
+            } else if !has_redacted_chunk && data.is_some() {
+                Some(json!({"redactedData": data.unwrap_or_default()}))
+            } else {
+                None
+            };
+            if text.is_some() || metadata.is_some() {
+                let native = if self.blocks.contains_key(&index) {
+                    None
+                } else {
+                    metadata.clone()
+                };
+                self.ensure_reasoning_start(index, native, &mut events);
+                if let Some(text) = text
+                    && !text.is_empty()
+                {
+                    events.push(ProviderEvent::Reasoning(text));
+                }
+            } else if has_redacted_chunk {
+                self.ensure_reasoning_start(index, None, &mut events);
+            }
+            return Ok(events);
+        }
+        if let Some(tool_use) = delta.get("toolUse") {
+            let Some(tool_use) = tool_use.as_object() else {
+                return Err(stream_error("Invalid Bedrock Converse toolUse delta"));
+            };
+            let input = match tool_use.get("input") {
+                None => "",
+                Some(Value::String(input)) => input.as_str(),
+                Some(_) => {
+                    return Err(stream_error(
+                        "Bedrock Converse toolUse.input must be a string",
+                    ));
+                }
+            };
+            let Some(Block::Tool { raw, .. }) = self.blocks.get_mut(&index) else {
+                return Ok(Vec::new());
+            };
+            if input.is_empty() {
+                return Ok(Vec::new());
+            }
+            raw.push_str(input);
+            events.push(ProviderEvent::ToolCall {
+                index: index as usize,
+                id: None,
+                name: None,
+                arguments: Some(input.to_string()),
+            });
+            return Ok(events);
+        }
+        Ok(events)
+    }
+
+    fn on_content_block_stop(
+        &mut self,
+        object: &Map<String, Value>,
+    ) -> Result<Vec<ProviderEvent>, ProviderError> {
+        let Some(index) = object.get("contentBlockIndex").and_then(Value::as_u64) else {
+            return Err(stream_error(
+                "Bedrock Converse contentBlockStop is missing contentBlockIndex",
+            ));
+        };
+        let Some(block) = self.blocks.remove(&index) else {
+            return Ok(Vec::new());
+        };
+        let mut events = Vec::new();
+        match block {
+            Block::Text => {
+                events.push(ProviderEvent::TextEnd {
+                    native: None,
+                    text: None,
+                });
+            }
+            Block::Reasoning => {
+                let native = self.reasoning_end_native(index);
+                self.reasoning_signatures.remove(&index);
+                self.reasoning_redacted.remove(&index);
+                self.reasoning_data.remove(&index);
+                events.push(ProviderEvent::ReasoningEnd { native, text: None });
+            }
+            Block::Tool { id, name, raw } => {
+                let arguments = if raw.is_empty() {
+                    "{}".to_string()
+                } else {
+                    raw
+                };
+                self.has_tool_calls = true;
+                events.push(ProviderEvent::ToolCallFinal {
+                    index: index as usize,
+                    id: Some(id),
+                    name: Some(name),
+                    arguments,
+                    header: None,
+                });
+            }
+        }
+        Ok(events)
+    }
+
+    pub(crate) fn parse_frame(
+        &mut self,
+        frame: &EventStreamFrame,
+    ) -> Result<Vec<ProviderEvent>, ProviderError> {
+        if frame.message_type == "error" {
+            let code = frame.error_code.as_deref().unwrap_or_default();
+            let message = frame.error_message.as_deref().unwrap_or_default();
+            let message = match (code.is_empty(), message.is_empty()) {
+                (true, true) => "Bedrock Converse event-stream error".to_string(),
+                (false, true) => code.to_string(),
+                (true, false) => message.to_string(),
+                (false, false) => format!("{code}: {message}"),
+            };
+            return Err(ProviderError::Stream {
+                message,
+                retry_after: None,
+            });
+        }
+        if frame.message_type == "exception" {
+            let exception_type = frame.event_type.as_deref().unwrap_or_default();
+            let payload = self.parse_payload(frame)?;
+            return Err(self.exception_error(exception_type, &payload));
+        }
+        if frame.message_type != "event" {
+            return Ok(Vec::new());
+        }
+        let Some(event_type) = frame.event_type.as_deref() else {
+            return Ok(Vec::new());
+        };
+        if frame.payload.is_empty() {
+            return Ok(Vec::new());
+        }
+        let payload = self.parse_payload(frame)?;
+        let object = payload
+            .as_object()
+            .ok_or_else(|| stream_error("Failed to parse Bedrock Converse event-stream payload"))?;
+        match event_type {
+            "messageStart" => Ok(Vec::new()),
+            "contentBlockStart" => self.on_content_block_start(object),
+            "contentBlockDelta" => self.on_content_block_delta(object),
+            "contentBlockStop" => self.on_content_block_stop(object),
+            "messageStop" => {
+                let Some(reason) = object.get("stopReason").and_then(Value::as_str) else {
+                    return Err(stream_error(
+                        "Bedrock Converse messageStop is missing stopReason",
+                    ));
+                };
+                if matches!(reason, "malformed_model_output" | "malformed_tool_use") {
+                    return Err(stream_error(format!(
+                        "Bedrock Converse stopped with {reason}"
+                    )));
+                }
+                self.finish = Some(Finish {
+                    reason: map_finish_reason(reason).to_string(),
+                });
+                Ok(Vec::new())
+            }
+            "metadata" => {
+                if let Some(usage) = object.get("usage").filter(|usage| !usage.is_null()) {
+                    if !usage.is_object() {
+                        return Err(stream_error("Invalid Bedrock Converse metadata usage"));
+                    }
+                    self.usage = Some(usage.clone());
+                }
+                Ok(Vec::new())
+            }
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    pub(crate) fn finish(&mut self) -> Vec<ProviderEvent> {
+        if self.finished {
+            return Vec::new();
+        }
+        let Some(finish) = self.finish.clone() else {
+            return Vec::new();
+        };
+        self.finished = true;
+        let mut events = Vec::new();
+        let blocks = std::mem::take(&mut self.blocks);
+        for (index, block) in blocks {
+            match block {
+                Block::Text => events.push(ProviderEvent::TextEnd {
+                    native: None,
+                    text: None,
+                }),
+                Block::Reasoning => {
+                    let native = self.reasoning_end_native(index);
+                    events.push(ProviderEvent::ReasoningEnd { native, text: None });
+                }
+                Block::Tool { .. } => {}
+            }
+        }
+        self.reasoning_signatures.clear();
+        self.reasoning_redacted.clear();
+        self.reasoning_data.clear();
+        if let Some(usage) = self.usage.take() {
+            events.push(ProviderEvent::Usage(parse_usage(&usage)));
+        }
+        let reason = if finish.reason == "stop" && self.has_tool_calls {
+            "tool-calls".to_string()
+        } else {
+            finish.reason
+        };
+        events.push(ProviderEvent::Done {
+            finish_reason: Some(reason),
+        });
+        events
+    }
+}
+
+fn map_finish_reason(reason: &str) -> &'static str {
+    match reason {
+        "end_turn" | "stop_sequence" => "stop",
+        "max_tokens" | "model_context_window_exceeded" => "length",
+        "tool_use" => "tool-calls",
+        "content_filtered" | "guardrail_intervened" => "content-filter",
+        _ => "unknown",
+    }
+}
+
+fn parse_usage(usage: &Value) -> Usage {
+    let tokens = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
+    let non_cached = tokens("inputTokens");
+    let cache_read = tokens("cacheReadInputTokens");
+    let cache_write = tokens("cacheWriteInputTokens");
+    let input_tokens = non_cached
+        .saturating_add(cache_read)
+        .saturating_add(cache_write);
+    let output_tokens = tokens("outputTokens");
+    let total_tokens = usage
+        .get("totalTokens")
+        .and_then(Value::as_u64)
+        .unwrap_or_else(|| input_tokens.saturating_add(output_tokens));
+    Usage {
+        input_tokens,
+        cached_tokens: cache_read,
+        output_tokens,
+        reasoning_tokens: 0,
+        total_tokens,
+        cost: 0.0,
+        cache_ttl: None,
+    }
+}
+
+#[cfg(test)]
+fn encode_frame(headers: &[(&str, &str)], payload: &[u8]) -> Vec<u8> {
+    let mut header_bytes = Vec::new();
+    for (name, value) in headers {
+        header_bytes.push(name.len() as u8);
+        header_bytes.extend_from_slice(name.as_bytes());
+        header_bytes.push(7);
+        header_bytes.extend_from_slice(&(value.len() as u16).to_be_bytes());
+        header_bytes.extend_from_slice(value.as_bytes());
+    }
+    let total = 12 + header_bytes.len() + payload.len() + 4;
+    let mut frame = Vec::with_capacity(total);
+    frame.extend_from_slice(&(total as u32).to_be_bytes());
+    frame.extend_from_slice(&(header_bytes.len() as u32).to_be_bytes());
+    let prelude_crc = crc32_ieee(&frame[..8]);
+    frame.extend_from_slice(&prelude_crc.to_be_bytes());
+    frame.extend_from_slice(&header_bytes);
+    frame.extend_from_slice(payload);
+    let message_crc = crc32_ieee(&frame);
+    frame.extend_from_slice(&message_crc.to_be_bytes());
+    frame
+}
+
+#[cfg(test)]
+fn event_frame(event_type: &str, payload: &Value) -> Vec<u8> {
+    encode_frame(
+        &[
+            (":message-type", "event"),
+            (":event-type", event_type),
+            (":content-type", "application/json"),
+        ],
+        payload.to_string().as_bytes(),
+    )
+}
+
+#[cfg(test)]
+fn exception_frame(exception_type: &str, payload: &Value) -> Vec<u8> {
+    encode_frame(
+        &[
+            (":message-type", "exception"),
+            (":exception-type", exception_type),
+            (":content-type", "application/json"),
+        ],
+        payload.to_string().as_bytes(),
+    )
+}
+
+#[cfg(test)]
+fn error_frame(code: &str, message: &str) -> Vec<u8> {
+    encode_frame(
+        &[
+            (":message-type", "error"),
+            (":error-code", code),
+            (":error-message", message),
+        ],
+        b"",
+    )
+}
+
+#[cfg(test)]
+fn concat_frames(frames: impl IntoIterator<Item = Vec<u8>>) -> Vec<u8> {
+    frames.into_iter().flatten().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use futures_util::StreamExt;
+    use serde_json::json;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::*;
+    use crate::{FunctionCall, ImagePart, Provider, ProviderSession, ReasoningPart, ToolCall};
+
+    fn test_config(model: &str) -> ProviderConfig {
+        ProviderConfig {
+            mode: "amazon-bedrock".to_string(),
+            base_url: "https://bedrock-runtime.test".to_string(),
+            api_key: "test-bearer".to_string(),
+            model: model.to_string(),
+        }
+    }
+
+    fn build(
+        config: &ProviderConfig,
+        messages: &[ChatMessage],
+        tools: &[Value],
+        effort: Option<&str>,
+        max_tokens: Option<u64>,
+        native: Option<&Value>,
+    ) -> Result<Value, ProviderError> {
+        build_body(&RequestBody {
+            config,
+            messages,
+            tools,
+            temperature: 0.0,
+            effort,
+            max_output_tokens: max_tokens,
+            native,
+        })
+    }
+
+    fn data_url(mime: &str, bytes: &[u8]) -> String {
+        let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+        format!("data:{mime};base64,{encoded}")
+    }
+
+    fn b64_url(mime: &str, encoded: &str) -> String {
+        format!("data:{mime};base64,{encoded}")
+    }
+
+    fn read_tool() -> Value {
+        json!({
+            "type": "function",
+            "function": {
+                "name": "read",
+                "description": "Read a file",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"file_path": {"type": "string"}},
+                    "required": ["file_path"]
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn lowers_basic_request_and_system_inference_config() {
+        let config = test_config("us.anthropic.claude-sonnet-4-5-20250929-v1:0");
+        let body = build(
+            &config,
+            &[
+                ChatMessage::system("You are concise."),
+                ChatMessage::user("Say hello."),
+            ],
+            &[],
+            None,
+            Some(64),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            body,
+            json!({
+                "modelId": "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+                "system": [{"text": "You are concise."}],
+                "messages": [{"role": "user", "content": [{"text": "Say hello."}]}],
+                "inferenceConfig": {"maxTokens": 64, "temperature": 0}
+            })
+        );
+
+        let empty = build(
+            &config,
+            &[ChatMessage::system(" \t\n"), ChatMessage::user("hello")],
+            &[],
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(empty.get("system").is_none(), "{empty}");
+        assert!(
+            empty.get("additionalModelRequestFields").is_none(),
+            "{empty}"
+        );
+        assert_eq!(empty["inferenceConfig"], json!({"temperature": 0}));
+    }
+
+    #[test]
+    fn lowers_system_updates_in_order_and_merges_user_turns() {
+        let config = test_config("us.anthropic.claude-sonnet-4-5-20250929-v1:0");
+        let body = build(
+            &config,
+            &[
+                ChatMessage::user("Before."),
+                ChatMessage::system("Update."),
+                ChatMessage::assistant("After."),
+            ],
+            &[],
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            body["messages"],
+            json!([
+                {
+                    "role": "user",
+                    "content": [
+                        {"text": "Before."},
+                        {"text": "<system-update>\nUpdate.\n</system-update>"}
+                    ]
+                },
+                {"role": "assistant", "content": [{"text": "After."}]}
+            ])
+        );
+    }
+
+    #[test]
+    fn lowers_tool_config_calls_and_results() {
+        let config = test_config("us.anthropic.claude-sonnet-4-5-20250929-v1:0");
+        let blank_tool = json!({
+            "type": "function",
+            "function": {
+                "name": "lookup",
+                "description": " \t\r\n",
+                "parameters": {"type": "object"}
+            }
+        });
+        let body = build(
+            &config,
+            &[ChatMessage::user("hi")],
+            &[read_tool(), blank_tool],
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            body["toolConfig"]["tools"][0]["toolSpec"],
+            json!({
+                "name": "read",
+                "description": "Read a file",
+                "inputSchema": {
+                    "json": {
+                        "type": "object",
+                        "properties": {"file_path": {"type": "string"}},
+                        "required": ["file_path"]
+                    }
+                }
+            })
+        );
+        assert_eq!(
+            body["toolConfig"]["tools"][1]["toolSpec"],
+            json!({
+                "name": "lookup",
+                "inputSchema": {"json": {"type": "object"}}
+            })
+        );
+        assert!(body["toolConfig"].get("toolChoice").is_none());
+
+        let messages = vec![
+            ChatMessage::user("What is the weather?"),
+            ChatMessage::assistant_tool_calls(
+                None,
+                vec![
+                    ToolCall {
+                        id: "tool_1".to_string(),
+                        kind: "function".to_string(),
+                        function: FunctionCall {
+                            name: "browser.tabs.open".to_string(),
+                            arguments: r#"{"query":"weather","nested":{"":"drop"},"":"root"}"#
+                                .to_string(),
+                        },
+                        custom_header: None,
+                        native: None,
+                    },
+                    ToolCall::function("tool_2", "lookup", "{}"),
+                ],
+            ),
+            ChatMessage::tool("tool_1", "sunny"),
+            ChatMessage::tool("tool_2", ""),
+        ];
+        let body = build(&config, &messages, &[read_tool()], None, None, None).unwrap();
+        assert_eq!(
+            body["messages"],
+            json!([
+                {"role": "user", "content": [{"text": "What is the weather?"}]},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "toolUse": {
+                                "toolUseId": "tool_1",
+                                "name": "browser_tabs_open",
+                                "input": {"query": "weather", "nested": {}}
+                            }
+                        },
+                        {
+                            "toolUse": {
+                                "toolUseId": "tool_2",
+                                "name": "lookup",
+                                "input": {}
+                            }
+                        }
+                    ]
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "toolResult": {
+                                "toolUseId": "tool_1",
+                                "content": [{"text": "sunny"}],
+                                "status": "success"
+                            }
+                        },
+                        {
+                            "toolResult": {
+                                "toolUseId": "tool_2",
+                                "content": [{"text": "(no tool output)"}],
+                                "status": "success"
+                            }
+                        }
+                    ]
+                }
+            ])
+        );
+    }
+
+    #[test]
+    fn normalizes_tool_names_and_mistral_ids() {
+        assert_eq!(
+            normalize_tool_name("browser.tabs.open"),
+            "browser_tabs_open"
+        );
+        assert_eq!(normalize_tool_name("$lookup"), "_lookup");
+        assert_eq!(normalize_tool_name(""), "_");
+        assert_eq!(normalize_tool_name("   "), "___");
+        assert_eq!(normalize_tool_name(&"a".repeat(65)), "a".repeat(64));
+        assert_eq!(normalize_tool_name("lookup_123-ABC"), "lookup_123-ABC");
+
+        let config = test_config("mistral.mistral-large-2402-v1:0");
+        let call_id = "call_unknown";
+        let messages = vec![
+            ChatMessage::assistant_tool_calls(
+                None,
+                vec![ToolCall::function(
+                    call_id,
+                    "lookup",
+                    r#"{"query":"weather"}"#,
+                )],
+            ),
+            ChatMessage::tool(call_id, "sunny"),
+        ];
+        let body = build(&config, &messages, &[], None, None, None).unwrap();
+        let call = &body["messages"][0]["content"][0]["toolUse"];
+        let normalized = call["toolUseId"].as_str().unwrap();
+        assert_eq!(normalized.len(), 9);
+        assert!(
+            normalized
+                .chars()
+                .all(|character| character.is_ascii_alphanumeric())
+        );
+        assert_eq!(
+            body["messages"][1]["content"][0]["toolResult"]["toolUseId"],
+            json!(normalized)
+        );
+    }
+
+    #[test]
+    fn replays_scoped_reasoning_blocks() {
+        let model = "us.anthropic.claude-sonnet-4-5-20250929-v1:0";
+        let config = test_config(model);
+        let signed = ReasoningPart::new("Signed thought")
+            .with_native(json!({"signature": "sig_1"}))
+            .with_scope("amazon-bedrock", model, "bedrock");
+        let redacted = ReasoningPart::new("")
+            .with_native(json!({"redactedData": "cmVk"}))
+            .with_scope("amazon-bedrock", model, "bedrock");
+        let foreign = ReasoningPart::new("Foreign")
+            .with_native(json!({"signature": "old"}))
+            .with_scope("anthropic", model, "anthropic");
+        let empty_sig = ReasoningPart::new("Empty")
+            .with_native(json!({"signature": "  "}))
+            .with_scope("amazon-bedrock", model, "bedrock");
+        let messages = vec![
+            ChatMessage::assistant("Checking")
+                .with_reasoning(vec![foreign, signed, redacted, empty_sig]),
+        ];
+        let body = build(&config, &messages, &[], None, None, None).unwrap();
+        assert_eq!(
+            body["messages"][0]["content"],
+            json!([
+                {
+                    "reasoningContent": {
+                        "reasoningText": {"text": "Signed thought", "signature": "sig_1"}
+                    }
+                },
+                {"reasoningContent": {"redactedContent": "cmVk"}},
+                {"text": "Checking"}
+            ])
+        );
+        let only_unsigned = vec![ChatMessage::assistant("").with_reasoning(vec![
+            ReasoningPart::new("Partial").with_scope("amazon-bedrock", model, "bedrock"),
+        ])];
+        let body = build(&config, &only_unsigned, &[], None, None, None).unwrap();
+        assert_eq!(body["messages"], json!([]));
+    }
+
+    #[test]
+    fn applies_effort_thinking_and_block_binding_lowering() {
+        let cases = [
+            (
+                "us.anthropic.claude-sonnet-4-6",
+                "high",
+                json!({
+                    "thinking": {"type": "adaptive"},
+                    "output_config": {"effort": "high"}
+                }),
+            ),
+            (
+                "global.anthropic.claude-opus-5-5",
+                "high",
+                json!({
+                    "thinking": {
+                        "type": "adaptive",
+                        "block_binding": {"prefix_mismatch_behavior": "drop_block"}
+                    },
+                    "output_config": {"effort": "high"},
+                    "anthropic_beta": ["thinking-binding-controls-2026-08-01"]
+                }),
+            ),
+            (
+                "openai.gpt-oss-120b-1:0",
+                "low",
+                json!({"reasoning_effort": "low"}),
+            ),
+            (
+                "openai.gpt-5.6",
+                "low",
+                json!({"reasoning": {"effort": "low"}}),
+            ),
+            (
+                "us.xai.grok-4.6",
+                "low",
+                json!({"reasoning": {"effort": "low"}}),
+            ),
+            (
+                "us.amazon.nova-2-lite-v1:0",
+                "medium",
+                json!({"reasoningConfig": {"type": "enabled", "maxReasoningEffort": "medium"}}),
+            ),
+        ];
+        for (model, effort, expected) in cases {
+            let config = test_config(model);
+            let native = json!({"effort": effort});
+            let body = build(
+                &config,
+                &[ChatMessage::user("hi")],
+                &[],
+                None,
+                Some(64),
+                Some(&native),
+            )
+            .unwrap();
+            assert_eq!(
+                body["additionalModelRequestFields"], expected,
+                "{model}: {body}"
+            );
+        }
+
+        let manual = test_config("us.anthropic.claude-opus-4-5-20251101-v1:0");
+        let body = build(
+            &manual,
+            &[ChatMessage::user("hi")],
+            &[],
+            None,
+            Some(64),
+            Some(&json!({"effort": "high"})),
+        )
+        .unwrap();
+        assert_eq!(
+            body["additionalModelRequestFields"],
+            json!({"output_config": {"effort": "high"}})
+        );
+        let body = build(
+            &manual,
+            &[ChatMessage::user("hi")],
+            &[],
+            None,
+            Some(64),
+            Some(&json!({
+                "effort": "high",
+                "thinking": {"type": "enabled", "budgetTokens": 1024}
+            })),
+        )
+        .unwrap();
+        assert_eq!(
+            body["additionalModelRequestFields"],
+            json!({
+                "thinking": {"type": "enabled", "budget_tokens": 1024},
+                "output_config": {"effort": "high"}
+            })
+        );
+
+        let manual = test_config("us.anthropic.claude-sonnet-4-5-20250929-v1:0");
+        let body = build(
+            &manual,
+            &[ChatMessage::user("hi")],
+            &[],
+            None,
+            Some(64_000),
+            Some(&json!({"thinking": {"type": "enabled", "budgetTokens": 31_999}})),
+        )
+        .unwrap();
+        assert_eq!(
+            body["additionalModelRequestFields"]["thinking"]["budget_tokens"],
+            json!(31_999)
+        );
+        let body = build(
+            &manual,
+            &[ChatMessage::user("hi")],
+            &[],
+            None,
+            Some(20_000),
+            Some(&json!({"thinking": {"type": "enabled", "budgetTokens": 31_999}})),
+        )
+        .unwrap();
+        assert_eq!(
+            body["additionalModelRequestFields"]["thinking"]["budget_tokens"],
+            json!(10_000)
+        );
+        let body = build(
+            &manual,
+            &[ChatMessage::user("hi")],
+            &[],
+            None,
+            Some(1_500),
+            Some(&json!({"thinking": {"type": "enabled", "budgetTokens": 31_999}})),
+        )
+        .unwrap();
+        assert_eq!(
+            body["additionalModelRequestFields"]["thinking"]["budget_tokens"],
+            json!(1_024)
+        );
+
+        let binding = test_config("global.anthropic.claude-fable-5-1");
+        let body = build(&binding, &[ChatMessage::user("hi")], &[], None, None, None).unwrap();
+        assert_eq!(
+            body["additionalModelRequestFields"],
+            json!({
+                "thinking": {
+                    "type": "adaptive",
+                    "block_binding": {"prefix_mismatch_behavior": "drop_block"}
+                },
+                "anthropic_beta": ["thinking-binding-controls-2026-08-01"]
+            })
+        );
+        let disabled = build(
+            &binding,
+            &[ChatMessage::user("hi")],
+            &[],
+            None,
+            None,
+            Some(&json!({"thinking": {"type": "disabled"}})),
+        )
+        .unwrap();
+        assert_eq!(
+            disabled["additionalModelRequestFields"],
+            json!({"thinking": {"type": "disabled"}})
+        );
+        let plain = test_config("global.anthropic.claude-opus-5");
+        let body = build(&plain, &[ChatMessage::user("hi")], &[], None, None, None).unwrap();
+        assert!(body.get("additionalModelRequestFields").is_none(), "{body}");
+
+        let nova = test_config("us.amazon.nova-2-lite-v1:0");
+        let high = build(
+            &nova,
+            &[ChatMessage::user("hi")],
+            &[],
+            None,
+            Some(64),
+            Some(&json!({"effort": "high"})),
+        )
+        .unwrap();
+        assert_eq!(high["inferenceConfig"], json!({"temperature": 0}));
+        let low = build(
+            &nova,
+            &[ChatMessage::user("hi")],
+            &[],
+            None,
+            Some(64),
+            Some(&json!({"effort": "low"})),
+        )
+        .unwrap();
+        assert_eq!(
+            low["inferenceConfig"],
+            json!({"maxTokens": 64, "temperature": 0})
+        );
+
+        let session = test_config("us.anthropic.claude-sonnet-4-6");
+        let body = build(
+            &session,
+            &[ChatMessage::user("hi")],
+            &[],
+            Some("low"),
+            Some(64),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            body["additionalModelRequestFields"],
+            json!({
+                "thinking": {"type": "adaptive"},
+                "output_config": {"effort": "low"}
+            })
+        );
+    }
+
+    #[test]
+    fn lowers_native_options_and_rejects_malformed_values() {
+        let config = test_config("us.anthropic.claude-sonnet-4-6");
+        let native = json!({
+            "serviceTier": "priority",
+            "guardrail": {
+                "identifier": "abc123",
+                "version": "1",
+                "trace": "enabled",
+                "streamProcessingMode": "async"
+            },
+            "outputFormat": {
+                "type": "json_schema",
+                "name": "answer",
+                "schema": {"type": "object", "properties": {"product": {"type": "integer"}}}
+            },
+            "requestMetadata": {"suite": "opencode-ai"},
+            "customField": {"nested": true},
+            "thinking": {"type": "adaptive", "display": "summarized"}
+        });
+        let body = build(
+            &config,
+            &[ChatMessage::user("hi")],
+            &[],
+            None,
+            Some(64),
+            Some(&native),
+        )
+        .unwrap();
+        assert_eq!(
+            body,
+            json!({
+                "modelId": "us.anthropic.claude-sonnet-4-6",
+                "messages": [{"role": "user", "content": [{"text": "hi"}]}],
+                "inferenceConfig": {"maxTokens": 64, "temperature": 0},
+                "additionalModelRequestFields": {
+                    "customField": {"nested": true},
+                    "thinking": {"type": "adaptive", "display": "summarized"}
+                },
+                "serviceTier": {"type": "priority"},
+                "guardrailConfig": {
+                    "guardrailIdentifier": "abc123",
+                    "guardrailVersion": "1",
+                    "trace": "enabled",
+                    "streamProcessingMode": "async"
+                },
+                "outputConfig": {
+                    "textFormat": {
+                        "type": "json_schema",
+                        "structure": {
+                            "jsonSchema": {
+                                "schema": "{\"type\":\"object\",\"properties\":{\"product\":{\"type\":\"integer\"}}}",
+                                "name": "answer"
+                            }
+                        }
+                    }
+                },
+                "requestMetadata": {"suite": "opencode-ai"}
+            })
+        );
+
+        for malformed in [
+            json!({"thinking": {"type": "enabled"}}),
+            json!({"thinking": {"type": "automatic"}}),
+            json!({"serviceTier": 1}),
+            json!({"guardrail": {"identifier": "a"}}),
+            json!({"outputFormat": {"type": "json_schema", "schema": []}}),
+            json!({"requestMetadata": {"k": 1}}),
+        ] {
+            assert!(
+                build(
+                    &config,
+                    &[ChatMessage::user("hi")],
+                    &[],
+                    None,
+                    None,
+                    Some(&malformed)
+                )
+                .is_err(),
+                "{malformed}"
+            );
+        }
+    }
+
+    #[test]
+    fn lowers_user_media_and_documents() {
+        let config = test_config("us.anthropic.claude-sonnet-4-5-20250929-v1:0");
+        let messages = vec![ChatMessage::user_with_images(
+            "What is in this image?",
+            vec![
+                ImagePart {
+                    url: b64_url("image/png", "AAAA"),
+                    note: "screen".to_string(),
+                },
+                ImagePart {
+                    url: b64_url("image/jpg", "CCCC"),
+                    note: String::new(),
+                },
+            ],
+        )];
+        let body = build(&config, &messages, &[], None, None, None).unwrap();
+        assert_eq!(
+            body["messages"][0]["content"],
+            json!([
+                {"text": "What is in this image?\n- screen"},
+                {"image": {"format": "png", "source": {"bytes": "AAAA"}}},
+                {"image": {"format": "jpeg", "source": {"bytes": "CCCC"}}}
+            ])
+        );
+
+        let documents = vec![ChatMessage::user_with_images(
+            "Summarize",
+            vec![
+                ImagePart {
+                    url: data_url("application/pdf", b"PDFDATA"),
+                    note: "report_v1.2?.pdf".to_string(),
+                },
+                ImagePart {
+                    url: data_url("application/pdf", b"PDFDATA"),
+                    note: "report v1 2.pdf".to_string(),
+                },
+                ImagePart {
+                    url: data_url("text/plain", b"Hello"),
+                    note: String::new(),
+                },
+            ],
+        )];
+        let body = build(&config, &documents, &[], None, None, None).unwrap();
+        let content = body["messages"][0]["content"].as_array().unwrap();
+        assert!(
+            content.iter().any(|block| block.get("document")
+                == Some(&json!({
+                    "format": "pdf",
+                    "name": "report v1 2",
+                    "source": {"bytes": "UERGREFUQQ=="}
+                }))),
+            "{content:?}"
+        );
+        assert!(
+            content.iter().any(|block| block.get("document")
+                == Some(&json!({
+                    "format": "pdf",
+                    "name": "report v1 2 2",
+                    "source": {"bytes": "UERGREFUQQ=="}
+                }))),
+            "{content:?}"
+        );
+        assert!(
+            content.iter().any(|block| block.get("document")
+                == Some(&json!({
+                    "format": "txt",
+                    "name": "document",
+                    "source": {"bytes": "SGVsbG8="}
+                }))),
+            "{content:?}"
+        );
+
+        let remote = vec![ChatMessage::user_with_images(
+            "",
+            vec![ImagePart {
+                url: "https://example.test/image.png".to_string(),
+                note: String::new(),
+            }],
+        )];
+        let error = build(&config, &remote, &[], None, None, None).unwrap_err();
+        assert!(
+            error.to_string().contains("requires inline media"),
+            "{error}"
+        );
+
+        let bad_base64 = vec![ChatMessage::user_with_images(
+            "",
+            vec![ImagePart {
+                url: "data:image/png;base64,not base64!".to_string(),
+                note: String::new(),
+            }],
+        )];
+        let error = build(&config, &bad_base64, &[], None, None, None).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("media data must be valid base64"),
+            "{error}"
+        );
+
+        let unsupported_image = vec![ChatMessage::user_with_images(
+            "",
+            vec![ImagePart {
+                url: data_url("image/svg+xml", b"x"),
+                note: String::new(),
+            }],
+        )];
+        let error = build(&config, &unsupported_image, &[], None, None, None).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("does not support image media type image/svg+xml"),
+            "{error}"
+        );
+
+        let unsupported_doc = vec![ChatMessage::user_with_images(
+            "",
+            vec![ImagePart {
+                url: data_url("application/x-tar", b"x"),
+                note: String::new(),
+            }],
+        )];
+        let error = build(&config, &unsupported_doc, &[], None, None, None).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("does not support media type application/x-tar"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn lowers_audio_video_and_tool_result_image_placement() {
+        let config = test_config("mistral.voxtral-small-24b-2507");
+        let messages = vec![ChatMessage::user_with_images(
+            "Compare",
+            vec![ImagePart {
+                url: data_url("audio/x-wav", &[1, 2, 3]),
+                note: String::new(),
+            }],
+        )];
+        let body = build(&config, &messages, &[], None, None, None).unwrap();
+        assert_eq!(
+            body["messages"][0]["content"],
+            json!([
+                {"text": "Compare"},
+                {"audio": {"format": "wav", "source": {"bytes": "AQID"}}}
+            ])
+        );
+
+        let claude = test_config("us.anthropic.claude-sonnet-4-5-20250929-v1:0");
+        let messages = vec![
+            ChatMessage::assistant_tool_calls(
+                None,
+                vec![ToolCall::function("call_1", "read", "{}")],
+            ),
+            ChatMessage {
+                role: "tool".to_string(),
+                content: Some(String::new()),
+                tool_calls: None,
+                tool_call_id: Some("call_1".to_string()),
+                name: None,
+                images: vec![ImagePart {
+                    url: b64_url("image/png", "AAAA"),
+                    note: String::new(),
+                }],
+                reasoning: Vec::new(),
+                text_native: None,
+            },
+        ];
+        let body = build(&claude, &messages, &[], None, None, None).unwrap();
+        assert_eq!(
+            body["messages"][1]["content"],
+            json!([{
+                "toolResult": {
+                    "toolUseId": "call_1",
+                    "content": [{"image": {"format": "png", "source": {"bytes": "AAAA"}}}],
+                    "status": "success"
+                }
+            }])
+        );
+
+        let gpt = test_config("global.openai.gpt-6-sol");
+        let messages = vec![
+            ChatMessage::assistant_tool_calls(
+                None,
+                vec![
+                    ToolCall::function("tool_1", "first", "{}"),
+                    ToolCall::function("tool_2", "second", "{}"),
+                ],
+            ),
+            ChatMessage {
+                role: "tool".to_string(),
+                content: Some(String::new()),
+                tool_calls: None,
+                tool_call_id: Some("tool_1".to_string()),
+                name: None,
+                images: vec![ImagePart {
+                    url: b64_url("image/png", "AAAA"),
+                    note: String::new(),
+                }],
+                reasoning: Vec::new(),
+                text_native: None,
+            },
+            ChatMessage {
+                role: "tool".to_string(),
+                content: Some("Second image.".to_string()),
+                tool_calls: None,
+                tool_call_id: Some("tool_2".to_string()),
+                name: None,
+                images: vec![ImagePart {
+                    url: b64_url("image/jpeg", "BBBB"),
+                    note: String::new(),
+                }],
+                reasoning: Vec::new(),
+                text_native: None,
+            },
+        ];
+        let body = build(&gpt, &messages, &[], None, None, None).unwrap();
+        assert_eq!(
+            body["messages"][1]["content"],
+            json!([
+                {
+                    "toolResult": {
+                        "toolUseId": "tool_1",
+                        "content": [{"text": "See attached image."}],
+                        "status": "success"
+                    }
+                },
+                {
+                    "toolResult": {
+                        "toolUseId": "tool_2",
+                        "content": [{"text": "Second image."}],
+                        "status": "success"
+                    }
+                },
+                {"image": {"format": "png", "source": {"bytes": "AAAA"}}},
+                {"image": {"format": "jpeg", "source": {"bytes": "BBBB"}}}
+            ])
+        );
+    }
+
+    fn parse_frames(frames: &[Vec<u8>]) -> (Vec<ProviderEvent>, Option<ProviderError>) {
+        let mut decoder = EventStreamDecoder::default();
+        let mut parser = BedrockStreamParser::new("bedrock");
+        let mut events = Vec::new();
+        let mut error = None;
+        match decoder.push(&concat_frames(frames.iter().cloned())) {
+            Ok(decoded) => {
+                for frame in decoded {
+                    match parser.parse_frame(&frame) {
+                        Ok(parsed) => events.extend(parsed),
+                        Err(err) => {
+                            error = Some(err);
+                            break;
+                        }
+                    }
+                }
+            }
+            Err(err) => error = Some(err),
+        }
+        if error.is_none() {
+            match decoder.finish() {
+                Ok(()) => events.extend(parser.finish()),
+                Err(err) => error = Some(err),
+            }
+        }
+        (events, error)
+    }
+
+    #[test]
+    fn parses_text_stream_usage_and_finish() {
+        let frames = vec![
+            event_frame("messageStart", &json!({"role": "assistant"})),
+            event_frame(
+                "contentBlockDelta",
+                &json!({"contentBlockIndex": 0, "delta": {"text": "Hello"}}),
+            ),
+            event_frame(
+                "contentBlockDelta",
+                &json!({"contentBlockIndex": 0, "delta": {"text": "!"}}),
+            ),
+            event_frame("contentBlockStop", &json!({"contentBlockIndex": 0})),
+            event_frame("messageStop", &json!({"stopReason": "end_turn"})),
+            event_frame(
+                "metadata",
+                &json!({"usage": {"inputTokens": 5, "outputTokens": 2, "totalTokens": 7}}),
+            ),
+        ];
+        let (events, error) = parse_frames(&frames);
+        assert!(error.is_none(), "{error:?}");
+        assert_eq!(
+            events,
+            vec![
+                ProviderEvent::TextStart { native: None },
+                ProviderEvent::Text("Hello".to_string()),
+                ProviderEvent::Text("!".to_string()),
+                ProviderEvent::TextEnd {
+                    native: None,
+                    text: None
+                },
+                ProviderEvent::Usage(Usage {
+                    input_tokens: 5,
+                    cached_tokens: 0,
+                    output_tokens: 2,
+                    reasoning_tokens: 0,
+                    total_tokens: 7,
+                    cost: 0.0,
+                    cache_ttl: None,
+                }),
+                ProviderEvent::Done {
+                    finish_reason: Some("stop".to_string())
+                }
+            ]
+        );
+
+        let cache = vec![
+            event_frame("messageStop", &json!({"stopReason": "max_tokens"})),
+            event_frame(
+                "metadata",
+                &json!({"usage": {
+                    "inputTokens": 5,
+                    "outputTokens": 2,
+                    "totalTokens": 12,
+                    "cacheReadInputTokens": 3,
+                    "cacheWriteInputTokens": 2
+                }}),
+            ),
+            event_frame("metadata", &json!({"metrics": {"latencyMs": 100}})),
+        ];
+        let (events, error) = parse_frames(&cache);
+        assert!(error.is_none(), "{error:?}");
+        let usage = events
+            .iter()
+            .find_map(|event| match event {
+                ProviderEvent::Usage(usage) => Some(usage),
+                _ => None,
+            })
+            .expect("usage");
+        assert_eq!(usage.input_tokens, 10);
+        assert_eq!(usage.cached_tokens, 3);
+        assert_eq!(usage.output_tokens, 2);
+        assert_eq!(usage.total_tokens, 12);
+        let done = events
+            .iter()
+            .find_map(|event| match event {
+                ProviderEvent::Done { finish_reason } => finish_reason.clone(),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(done, "length");
+
+        for (stop, expected) in [
+            ("stop_sequence", "stop"),
+            ("tool_use", "tool-calls"),
+            ("content_filtered", "content-filter"),
+            ("guardrail_intervened", "content-filter"),
+            ("model_context_window_exceeded", "length"),
+            ("future_reason", "unknown"),
+        ] {
+            let (events, error) =
+                parse_frames(&[event_frame("messageStop", &json!({"stopReason": stop}))]);
+            assert!(error.is_none(), "{stop}: {error:?}");
+            assert!(events.iter().any(|event| matches!(
+                event,
+                ProviderEvent::Done { finish_reason: Some(reason) } if reason == expected
+            )));
+        }
+        for malformed in ["malformed_model_output", "malformed_tool_use"] {
+            let (_, error) = parse_frames(&[event_frame(
+                "messageStop",
+                &json!({"stopReason": malformed}),
+            )]);
+            let error = error.expect("malformed stop should fail");
+            assert!(error.to_string().contains(malformed), "{error}");
+        }
+        let (events, error) = parse_frames(&[event_frame(
+            "metadata",
+            &json!({"usage": {"inputTokens": 5}}),
+        )]);
+        assert!(error.is_none());
+        assert!(
+            events.is_empty(),
+            "metadata-only stream must not finish: {events:?}"
+        );
+    }
+
+    #[test]
+    fn parses_tool_calls_and_ignores_unopened_deltas() {
+        let frames = vec![
+            event_frame("messageStart", &json!({"role": "assistant"})),
+            event_frame(
+                "contentBlockDelta",
+                &json!({"contentBlockIndex": 9, "delta": {"toolUse": {"input": "{}"}}}),
+            ),
+            event_frame(
+                "contentBlockStart",
+                &json!({
+                    "contentBlockIndex": 0,
+                    "start": {"toolUse": {"toolUseId": "tool_1", "name": "lookup"}}
+                }),
+            ),
+            event_frame(
+                "contentBlockDelta",
+                &json!({"contentBlockIndex": 0, "delta": {"toolUse": {"input": "{\"query\""}}}),
+            ),
+            event_frame(
+                "contentBlockDelta",
+                &json!({"contentBlockIndex": 0, "delta": {"toolUse": {"input": ":\"weather\"}"}}}),
+            ),
+            event_frame("contentBlockStop", &json!({"contentBlockIndex": 0})),
+            event_frame(
+                "contentBlockDelta",
+                &json!({"contentBlockIndex": 0, "delta": {"toolUse": {"input": "{\"late\":true}"}}}),
+            ),
+            event_frame("messageStop", &json!({"stopReason": "end_turn"})),
+        ];
+        let (events, error) = parse_frames(&frames);
+        assert!(error.is_none(), "{error:?}");
+        assert_eq!(
+            events,
+            vec![
+                ProviderEvent::ToolCall {
+                    index: 0,
+                    id: Some("tool_1".to_string()),
+                    name: Some("lookup".to_string()),
+                    arguments: None
+                },
+                ProviderEvent::ToolCall {
+                    index: 0,
+                    id: None,
+                    name: None,
+                    arguments: Some("{\"query\"".to_string())
+                },
+                ProviderEvent::ToolCall {
+                    index: 0,
+                    id: None,
+                    name: None,
+                    arguments: Some(":\"weather\"}".to_string())
+                },
+                ProviderEvent::ToolCallFinal {
+                    index: 0,
+                    id: Some("tool_1".to_string()),
+                    name: Some("lookup".to_string()),
+                    arguments: "{\"query\":\"weather\"}".to_string(),
+                    header: None
+                },
+                ProviderEvent::Done {
+                    finish_reason: Some("tool-calls".to_string())
+                }
+            ]
+        );
+
+        let empty = vec![
+            event_frame(
+                "contentBlockStart",
+                &json!({
+                    "contentBlockIndex": 0,
+                    "start": {"toolUse": {"toolUseId": "tool_1", "name": "noop"}}
+                }),
+            ),
+            event_frame("contentBlockStop", &json!({"contentBlockIndex": 0})),
+            event_frame("messageStop", &json!({"stopReason": "tool_use"})),
+        ];
+        let (events, error) = parse_frames(&empty);
+        assert!(error.is_none());
+        assert!(events.iter().any(|event| matches!(
+            event,
+            ProviderEvent::ToolCallFinal { arguments, .. } if arguments == "{}"
+        )));
+    }
+
+    #[test]
+    fn parses_reasoning_signatures_and_redacted_data() {
+        let frames = vec![
+            event_frame("messageStart", &json!({"role": "assistant"})),
+            event_frame(
+                "contentBlockDelta",
+                &json!({"contentBlockIndex": 0, "delta": {"reasoningContent": {"text": "Let me think."}}}),
+            ),
+            event_frame(
+                "contentBlockDelta",
+                &json!({"contentBlockIndex": 0, "delta": {"reasoningContent": {"signature": "sig_1"}}}),
+            ),
+            event_frame("contentBlockStop", &json!({"contentBlockIndex": 0})),
+            event_frame(
+                "contentBlockDelta",
+                &json!({"contentBlockIndex": 1, "delta": {"reasoningContent": {"redactedContent": "AQ=="}}}),
+            ),
+            event_frame(
+                "contentBlockDelta",
+                &json!({"contentBlockIndex": 1, "delta": {"reasoningContent": {"redactedContent": "AgM="}}}),
+            ),
+            event_frame("contentBlockStop", &json!({"contentBlockIndex": 1})),
+            event_frame(
+                "contentBlockDelta",
+                &json!({"contentBlockIndex": 2, "delta": {"reasoningContent": {"data": "cmVk"}}}),
+            ),
+            event_frame("contentBlockStop", &json!({"contentBlockIndex": 2})),
+            event_frame("messageStop", &json!({"stopReason": "end_turn"})),
+        ];
+        let (events, error) = parse_frames(&frames);
+        assert!(error.is_none(), "{error:?}");
+        let ends: Vec<&Option<Value>> = events
+            .iter()
+            .filter_map(|event| match event {
+                ProviderEvent::ReasoningEnd { native, .. } => Some(native),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            ends,
+            vec![
+                &Some(json!({"bedrock": {"signature": "sig_1"}})),
+                &Some(json!({"bedrock": {"redactedData": "AQID"}})),
+                &Some(json!({"bedrock": {"redactedData": "cmVk"}})),
+            ]
+        );
+        assert!(events.iter().any(|event| matches!(
+            event,
+            ProviderEvent::Reasoning(text) if text == "Let me think."
+        )));
+
+        let invalid = vec![event_frame(
+            "contentBlockDelta",
+            &json!({"contentBlockIndex": 0, "delta": {"reasoningContent": {"redactedContent": "%%=="}}}),
+        )];
+        let (_, error) = parse_frames(&invalid);
+        let error = error.expect("invalid base64 should fail");
+        assert!(
+            error
+                .to_string()
+                .contains("reasoningContent.redactedContent contains invalid base64 data"),
+            "{error}"
+        );
+
+        let no_stop = vec![
+            event_frame(
+                "contentBlockDelta",
+                &json!({"contentBlockIndex": 0, "delta": {"reasoningContent": {"text": "Think"}}}),
+            ),
+            event_frame(
+                "contentBlockDelta",
+                &json!({"contentBlockIndex": 0, "delta": {"reasoningContent": {"signature": "sig_2"}}}),
+            ),
+            event_frame("messageStop", &json!({"stopReason": "end_turn"})),
+        ];
+        let (events, error) = parse_frames(&no_stop);
+        assert!(error.is_none(), "{error:?}");
+        assert!(events.iter().any(|event| matches!(
+            event,
+            ProviderEvent::ReasoningEnd { native: Some(native), .. }
+                if native == &json!({"bedrock": {"signature": "sig_2"}})
+        )));
+    }
+
+    #[test]
+    fn decoder_handles_split_frames_padding_and_truncation() {
+        let frames = vec![
+            event_frame("messageStart", &json!({"role": "assistant"})),
+            event_frame(
+                "contentBlockDelta",
+                &json!({"contentBlockIndex": 0, "delta": {"text": "Hi"}, "p": "abc"}),
+            ),
+            event_frame("messageStop", &json!({"stopReason": "end_turn"})),
+            event_frame(
+                "metadata",
+                &json!({"usage": {"inputTokens": 5, "outputTokens": 1, "totalTokens": 6}}),
+            ),
+        ];
+        let bytes = concat_frames(frames);
+        let mut decoder = EventStreamDecoder::default();
+        let mut parser = BedrockStreamParser::new("bedrock");
+        let mut events = Vec::new();
+        for chunk in [&bytes[..2], &bytes[2..17], &bytes[17..]] {
+            if chunk.is_empty() {
+                continue;
+            }
+            for frame in decoder.push(chunk).unwrap() {
+                events.extend(parser.parse_frame(&frame).unwrap());
+            }
+        }
+        decoder.finish().unwrap();
+        events.extend(parser.finish());
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, ProviderEvent::Text(text) if text == "Hi"))
+        );
+        assert!(events.iter().any(|event| matches!(
+            event,
+            ProviderEvent::Done { finish_reason: Some(reason) } if reason == "stop"
+        )));
+
+        let partial = event_frame("metadata", &json!({"usage": {"inputTokens": 5}}));
+        let partial = &partial[..partial.len() - 1];
+        let mut decoder = EventStreamDecoder::default();
+        let (events, error) = {
+            let mut parser = BedrockStreamParser::new("bedrock");
+            let frames = decoder
+                .push(&concat_frames([
+                    event_frame("messageStop", &json!({"stopReason": "end_turn"})),
+                    partial.to_vec(),
+                ]))
+                .unwrap();
+            let mut events = Vec::new();
+            for frame in frames {
+                events.extend(parser.parse_frame(&frame).unwrap());
+            }
+            let error = decoder.finish().unwrap_err();
+            (events, error)
+        };
+        assert!(
+            events
+                .iter()
+                .all(|event| !matches!(event, ProviderEvent::Done { .. }))
+        );
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("{} buffered bytes remain", partial.len())),
+            "{error}"
+        );
+
+        let mut bad = event_frame("messageStop", &json!({"stopReason": "end_turn"}));
+        let last = bad.len() - 1;
+        bad[last] ^= 0xff;
+        let mut decoder = EventStreamDecoder::default();
+        let error = decoder.push(&bad).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Failed to decode Bedrock Converse event-stream frame"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn classifies_error_and_exception_frames() {
+        let (_, error) = parse_frames(&[error_frame("BadStream", "Stream failed")]);
+        let error = error.expect("error frame");
+        assert_eq!(
+            match error {
+                ProviderError::Stream { message, .. } => message,
+                other => format!("{other:?}"),
+            },
+            "BadStream: Stream failed"
+        );
+
+        let throttled = exception_frame(
+            "throttlingException",
+            &json!({"message": "Slow down", "details": {"opaque": [1, 2]}, "trace": "outer", "p": "padding"}),
+        );
+        let (_, error) = parse_frames(&[throttled]);
+        match error.expect("throttling") {
+            ProviderError::HttpStatus { status, body, .. } => {
+                assert_eq!(status, 429);
+                assert_eq!(body, "Slow down");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+
+        let validation = exception_frame(
+            "validationException",
+            &json!({"message": "Input is too long for requested model"}),
+        );
+        let (_, error) = parse_frames(&[validation]);
+        match error.expect("validation") {
+            ProviderError::HttpStatus { status, body, .. } => {
+                assert_eq!(status, 400);
+                assert_eq!(body, "Input is too long for requested model");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+
+        for (status, expected) in [(500u16, 500u16), (400, 400)] {
+            let frame = exception_frame(
+                "modelStreamErrorException",
+                &json!({"originalMessage": "Upstream rejected request", "originalStatusCode": status}),
+            );
+            let (_, error) = parse_frames(&[frame]);
+            match error.expect("stream error") {
+                ProviderError::HttpStatus {
+                    status: actual,
+                    body,
+                    ..
+                } => {
+                    assert_eq!(actual, expected);
+                    assert_eq!(body, "Upstream rejected request");
+                }
+                other => panic!("unexpected error: {other:?}"),
+            }
+        }
+
+        let unknown = vec![
+            event_frame("messageStart", &json!({"role": "assistant"})),
+            event_frame("messageStop", &json!({"stopReason": "end_turn"})),
+            exception_frame(
+                "futureException",
+                &json!({"message": "A future provider failure"}),
+            ),
+        ];
+        let (_, error) = parse_frames(&unknown);
+        match error.expect("unknown exception") {
+            ProviderError::Stream { message, .. } => {
+                assert_eq!(message, "A future provider failure");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+
+        let malformed = encode_frame(
+            &[(":message-type", "event"), (":event-type", "messageStart")],
+            b"{\"malformed\":",
+        );
+        let (_, error) = parse_frames(&[malformed]);
+        assert!(
+            error
+                .expect("malformed payload")
+                .to_string()
+                .contains("Failed to parse Bedrock Converse event-stream payload")
+        );
+
+        let (_, error) = parse_frames(&[
+            event_frame("futureEvent", &json!({"message": "Ignore this"})),
+            event_frame("messageStop", &json!({"stopReason": "end_turn"})),
+        ]);
+        assert!(error.is_none());
+    }
+
+    #[tokio::test]
+    async fn streams_binary_event_frames_with_bearer_auth() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        type Captured = (String, Vec<(String, String)>, Value);
+        let captured: Arc<Mutex<Captured>> =
+            Arc::new(Mutex::new((String::new(), Vec::new(), Value::Null)));
+        let seen = captured.clone();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buffer = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let separator = [13u8, 10u8, 13, 10];
+            loop {
+                let read = socket.read(&mut chunk).await.unwrap();
+                if read == 0 {
+                    break;
+                }
+                buffer.extend_from_slice(&chunk[..read]);
+                let Some(position) = buffer
+                    .windows(separator.len())
+                    .position(|window| window == separator)
+                else {
+                    continue;
+                };
+                let head = String::from_utf8_lossy(&buffer[..position]).to_string();
+                let mut lines = head.lines();
+                let request_line = lines.next().unwrap_or_default();
+                let path = request_line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or_default()
+                    .to_string();
+                let headers: Vec<(String, String)> = lines
+                    .filter_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        Some((name.trim().to_ascii_lowercase(), value.trim().to_string()))
+                    })
+                    .collect();
+                let length = headers
+                    .iter()
+                    .find(|(name, _)| name == "content-length")
+                    .and_then(|(_, value)| value.parse::<usize>().ok())
+                    .unwrap_or(0);
+                if buffer.len() < position + separator.len() + length {
+                    continue;
+                }
+                let body = &buffer[position + separator.len()..position + separator.len() + length];
+                *seen.lock().unwrap() = (
+                    path,
+                    headers,
+                    serde_json::from_slice(body).unwrap_or(Value::Null),
+                );
+                break;
+            }
+            let frames = concat_frames([
+                event_frame("messageStart", &json!({"role": "assistant"})),
+                event_frame(
+                    "contentBlockDelta",
+                    &json!({"contentBlockIndex": 0, "delta": {"text": "Hi"}}),
+                ),
+                event_frame("contentBlockStop", &json!({"contentBlockIndex": 0})),
+                event_frame("messageStop", &json!({"stopReason": "end_turn"})),
+                event_frame(
+                    "metadata",
+                    &json!({"usage": {"inputTokens": 3, "outputTokens": 1, "totalTokens": 4}}),
+                ),
+            ]);
+            let mut response = Vec::new();
+            response.extend_from_slice(b"HTTP/1.1 200 OK\r\n");
+            response.extend_from_slice(b"Content-Type: application/vnd.amazon.eventstream\r\n");
+            response
+                .extend_from_slice(format!("Content-Length: {}\r\n\r\n", frames.len()).as_bytes());
+            response.extend_from_slice(&frames);
+            let _ = socket.write_all(&response).await;
+        });
+
+        let model = "us.anthropic.claude-sonnet-4-6";
+        let provider = Provider::new(ProviderConfig {
+            mode: "amazon-bedrock".to_string(),
+            base_url: format!("http://{address}"),
+            api_key: "test-bearer".to_string(),
+            model: model.to_string(),
+        })
+        .unwrap()
+        .with_protocol(ProviderProtocol::BedrockConverse);
+        let native = json!({"effort": "high"});
+        let mut stream = provider
+            .stream_chat_for_session(
+                &[ChatMessage::user("hello")],
+                &[],
+                0.0,
+                ProviderSession {
+                    session_id: "session",
+                    affinity: "affinity",
+                    reasoning_effort: None,
+                    max_tokens: None,
+                    text_verbosity: None,
+                    native: Some(&native),
+                },
+            )
+            .await
+            .unwrap();
+        let mut events = Vec::new();
+        while let Some(event) = stream.next().await {
+            events.push(event.unwrap());
+        }
+        assert!(events.iter().any(|event| matches!(
+            event,
+            ProviderEvent::Text(text) if text == "Hi"
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            ProviderEvent::Done { finish_reason: Some(reason) } if reason == "stop"
+        )));
+        let (path, headers, body) = captured.lock().unwrap().clone();
+        assert_eq!(
+            path,
+            "/model/us.anthropic.claude-sonnet-4-6/converse-stream"
+        );
+        assert_eq!(
+            headers
+                .iter()
+                .find(|(name, _)| name == "authorization")
+                .map(|(_, value)| value.as_str()),
+            Some("Bearer test-bearer")
+        );
+        assert_eq!(body["modelId"], json!(model));
+        assert_eq!(
+            body["additionalModelRequestFields"],
+            json!({
+                "thinking": {"type": "adaptive"},
+                "output_config": {"effort": "high"}
+            })
+        );
+    }
+}

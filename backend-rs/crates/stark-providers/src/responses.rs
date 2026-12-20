@@ -7,19 +7,22 @@
 //! prompt-cache TTL options (`prompt_cache_options` / `prompt_cache_retention`),
 //! session-affinity `prompt_cache_key` routing and upstream native provider
 //! options (Open Responses generation options, reasoning mode/context,
-//! allowed tools, context management and persistent-reasoning body shape).
-//! Hosted tools, namespaces, async tools and compaction checkpoints are not
-//! yet represented by Stark's `ChatMessage`; everything else follows upstream
-//! lowering and stream event normalization.
+//! allowed tools, context management and persistent-reasoning body shape),
+//! provider-executed hosted tool items (web search, file search, code
+//! interpreter, MCP, computer use, image generation and hosted clock helpers)
+//! with native item replay/portable content fallback, and generated assistant
+//! media replay as portable image input. Namespaces, async tools and
+//! compaction checkpoints are not yet represented by Stark's `ChatMessage`.
 
 use std::collections::{HashMap, HashSet};
 
+use base64::Engine as _;
 use serde_json::{Map, Value, json};
 
 use crate::cache::CacheSetting;
 use crate::{
-    ChatMessage, FreeformCustom, ProviderConfig, ProviderError, ProviderEvent, ProviderProtocol,
-    Usage, js_json, normalize_reasoning_effort,
+    ChatMessage, FreeformCustom, HostedToolResult, ProviderConfig, ProviderError, ProviderEvent,
+    ProviderProtocol, ToolCall, Usage, js_json, normalize_reasoning_effort,
 };
 
 pub(crate) fn endpoint(config: &ProviderConfig) -> String {
@@ -491,8 +494,19 @@ pub(crate) fn build_body(input: &RequestBody<'_>) -> Result<Value, ProviderError
                         "content": [{"type": "output_text", "text": text}],
                     }));
                 }
+                for image in &message.images {
+                    items.push(json!({
+                        "type": "message",
+                        "role": "user",
+                        "content": [lower_image_part(image)],
+                    }));
+                }
                 if let Some(calls) = &message.tool_calls {
                     for call in calls {
+                        if call.provider_executed {
+                            lower_hosted_tool_call(call, input, &mut items);
+                            continue;
+                        }
                         let raw = call.function.arguments.trim();
                         let parsed = if raw.is_empty() {
                             json!({})
@@ -676,6 +690,231 @@ pub(crate) fn build_body(input: &RequestBody<'_>) -> Result<Value, ProviderError
         }
     }
     Ok(Value::Object(body))
+}
+
+fn responses_hosted_tool_name(item_type: &str) -> Option<&'static str> {
+    Some(match item_type {
+        "web_search_call" => "web_search",
+        "file_search_call" => "file_search",
+        "code_interpreter_call" => "code_interpreter",
+        "mcp_call" => "mcp",
+        "web_search_preview_call" => "web_search_preview",
+        "computer_call" => "computer_use",
+        "image_generation_call" => "image_generation",
+        "video_metadata_call"
+        | "video_metadata_call_output"
+        | "video_read_call"
+        | "video_read_call_output" => "video_read",
+        "reasoning_deadline" => "reasoning_deadline",
+        "current_time_reminder" => "current_time_reminder",
+        "clock_call" | "clock_call_output" => "clock",
+        _ => return None,
+    })
+}
+
+fn insert_if_present(output: &mut Map<String, Value>, key: &str, item: &Map<String, Value>) {
+    if let Some(value) = item.get(key) {
+        output.insert(key.to_string(), value.clone());
+    }
+}
+
+fn responses_hosted_tool_input(item_type: &str, item: &Map<String, Value>) -> Value {
+    let mut output = Map::new();
+    match item_type {
+        "web_search_call" | "web_search_preview_call" | "computer_call" => {
+            return item
+                .get("action")
+                .cloned()
+                .filter(|action| !action.is_null())
+                .unwrap_or_else(|| json!({}));
+        }
+        "file_search_call" => {
+            let queries = item
+                .get("queries")
+                .cloned()
+                .filter(|queries| !queries.is_null())
+                .unwrap_or_else(|| json!([]));
+            output.insert("queries".to_string(), queries);
+        }
+        "code_interpreter_call" => {
+            insert_if_present(&mut output, "code", item);
+            insert_if_present(&mut output, "container_id", item);
+        }
+        "mcp_call" => {
+            insert_if_present(&mut output, "server_label", item);
+            insert_if_present(&mut output, "name", item);
+            insert_if_present(&mut output, "arguments", item);
+        }
+        "image_generation_call" => {}
+        "video_metadata_call" | "video_read_call" => {
+            for (key, value) in item {
+                if key != "id" && key != "type" {
+                    output.insert(key.clone(), value.clone());
+                }
+            }
+        }
+        "video_metadata_call_output"
+        | "video_read_call_output"
+        | "clock_call"
+        | "clock_call_output" => {
+            insert_if_present(&mut output, "call_id", item);
+        }
+        "reasoning_deadline" => {
+            insert_if_present(&mut output, "deadline", item);
+            if let Some(reason) = item.get("reason").filter(|reason| !reason.is_null()) {
+                output.insert("reason".to_string(), reason.clone());
+            }
+        }
+        "current_time_reminder" => {
+            insert_if_present(&mut output, "current_time", item);
+        }
+        _ => {}
+    }
+    Value::Object(output)
+}
+
+fn hosted_image_generation_result(
+    item: &Map<String, Value>,
+) -> Result<(Value, bool, Option<String>), ProviderError> {
+    let malformed = || ProviderError::InvalidOutput {
+        message: "OpenAI Responses returned a malformed image_generation_call item".to_string(),
+        status: Some(200),
+    };
+    if let Some(status) = item.get("status")
+        && !status.is_string()
+    {
+        return Err(malformed());
+    }
+    if let Some(format) = item.get("output_format")
+        && !matches!(format.as_str(), Some("png" | "jpeg" | "webp"))
+    {
+        return Err(malformed());
+    }
+    if let Some(revised) = item.get("revised_prompt")
+        && !revised.is_null()
+        && !revised.is_string()
+    {
+        return Err(malformed());
+    }
+    let result = match item.get("result") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(result)) => Some(result.as_str()),
+        Some(_) => return Err(malformed()),
+    };
+    if let Some(result) = result.filter(|result| !result.is_empty()) {
+        base64::engine::general_purpose::STANDARD
+            .decode(result)
+            .map_err(|_| ProviderError::InvalidOutput {
+                message: "OpenAI Responses returned invalid image base64".to_string(),
+                status: Some(200),
+            })?;
+        let format = item
+            .get("output_format")
+            .and_then(Value::as_str)
+            .unwrap_or("png");
+        let content = json!([{
+            "type": "file",
+            "uri": format!("data:image/{format};base64,{result}"),
+            "mime": format!("image/{format}"),
+        }]);
+        return Ok((content, false, Some("content".to_string())));
+    }
+    if let Some(error) = item.get("error").filter(|error| !error.is_null()) {
+        return Ok((error.clone(), true, None));
+    }
+    Ok((Value::Object(item.clone()), false, None))
+}
+
+fn is_known_responses_hosted_item(item_type: &str) -> bool {
+    matches!(
+        item_type,
+        "web_search_call"
+            | "file_search_call"
+            | "code_interpreter_call"
+            | "mcp_call"
+            | "web_search_preview_call"
+            | "computer_call"
+            | "image_generation_call"
+            | "video_metadata_call"
+            | "video_metadata_call_output"
+            | "video_read_call"
+            | "video_read_call_output"
+            | "reasoning_deadline"
+            | "current_time_reminder"
+            | "clock_call"
+            | "clock_call_output"
+    )
+}
+
+fn hosted_tool_result_text(result: &HostedToolResult) -> String {
+    if result.result_type.as_deref() == Some("text") {
+        return result.content.as_str().unwrap_or_default().to_string();
+    }
+    if result.is_error || result.result_type.is_none() {
+        return serde_json::to_string(&result.content).unwrap_or_else(|_| "null".to_string());
+    }
+    result.content.to_string()
+}
+
+fn lower_hosted_tool_result_content(content: &Value, out: &mut Vec<Value>) {
+    let Some(items) = content.as_array() else {
+        out.push(json!({"type": "input_text", "text": content.to_string()}));
+        return;
+    };
+    for item in items {
+        match item.get("type").and_then(Value::as_str) {
+            Some("text") => {
+                if let Some(text) = item.get("text").and_then(Value::as_str) {
+                    out.push(json!({"type": "input_text", "text": text}));
+                }
+            }
+            Some("file") => {
+                let uri = item.get("uri").and_then(Value::as_str).unwrap_or_default();
+                let image = crate::ImagePart {
+                    url: uri.to_string(),
+                    note: String::new(),
+                    native: None,
+                };
+                out.push(lower_image_part(&image));
+            }
+            _ => out.push(json!({"type": "input_text", "text": item.to_string()})),
+        }
+    }
+}
+
+fn lower_hosted_tool_call(call: &ToolCall, input: &RequestBody<'_>, items: &mut Vec<Value>) {
+    let Some(result) = call.hosted_result.as_deref() else {
+        return;
+    };
+    let expected_id = result
+        .native
+        .as_ref()
+        .and_then(|native| native.get("itemId"))
+        .and_then(Value::as_str);
+    if result.result_type.is_none()
+        && !result.is_error
+        && input.config.mode.eq_ignore_ascii_case("openai")
+        && let Some(item) = result.content.as_object()
+        && item
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(is_known_responses_hosted_item)
+        && item.get("id").and_then(Value::as_str) == expected_id
+    {
+        items.push(Value::Object(item.clone()));
+        return;
+    }
+    let content = if result.result_type.as_deref() == Some("content") {
+        let mut lowered = Vec::new();
+        lower_hosted_tool_result_content(&result.content, &mut lowered);
+        lowered
+    } else {
+        vec![json!({
+            "type": "input_text",
+            "text": hosted_tool_result_text(result),
+        })]
+    };
+    items.push(json!({"type": "message", "role": "user", "content": content}));
 }
 
 fn lower_image_part(image: &crate::ImagePart) -> Value {
@@ -1054,10 +1293,14 @@ impl ResponsesStreamParser {
         if let Some(index) = event.get("output_index").and_then(Value::as_u64) {
             self.output_items.insert(index, resolved.clone());
         }
-        Ok(self.finish_item(&resolved, item))
+        self.finish_item(&resolved, item)
     }
 
-    fn finish_item(&mut self, resolved: &str, item: &Map<String, Value>) -> Vec<ProviderEvent> {
+    fn finish_item(
+        &mut self,
+        resolved: &str,
+        item: &Map<String, Value>,
+    ) -> Result<Vec<ProviderEvent>, ProviderError> {
         let item_type = item.get("type").and_then(Value::as_str).unwrap_or_default();
         match item_type {
             "message" => {
@@ -1094,9 +1337,24 @@ impl ResponsesStreamParser {
                 if self.message_id.as_deref() == Some(resolved) {
                     self.message_id = None;
                 }
-                events
+                Ok(events)
             }
-            "function_call" | "custom_tool_call" => self.finish_tool_item(resolved, item),
+            "function_call" | "custom_tool_call" => Ok(self.finish_tool_item(resolved, item)),
+            "web_search_call"
+            | "file_search_call"
+            | "code_interpreter_call"
+            | "mcp_call"
+            | "web_search_preview_call"
+            | "computer_call"
+            | "image_generation_call"
+            | "video_metadata_call"
+            | "video_metadata_call_output"
+            | "video_read_call"
+            | "video_read_call_output"
+            | "reasoning_deadline"
+            | "current_time_reminder"
+            | "clock_call"
+            | "clock_call_output" => self.finish_hosted_item(item),
             "reasoning" => {
                 let opened = self.reasoning_ids.remove(resolved);
                 let streamed = self.reasoning_streamed.remove(resolved);
@@ -1119,10 +1377,54 @@ impl ResponsesStreamParser {
                     native: Some(metadata),
                     text,
                 });
-                events
+                Ok(events)
             }
-            _ => Vec::new(),
+            _ => Ok(Vec::new()),
         }
+    }
+
+    fn finish_hosted_item(
+        &mut self,
+        item: &Map<String, Value>,
+    ) -> Result<Vec<ProviderEvent>, ProviderError> {
+        let Some(id) = item
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        else {
+            return Ok(Vec::new());
+        };
+        let item_type = item.get("type").and_then(Value::as_str).unwrap_or_default();
+        let Some(name) = responses_hosted_tool_name(item_type) else {
+            return Ok(Vec::new());
+        };
+        let input = responses_hosted_tool_input(item_type, item);
+        let index = self.next_tool_index;
+        self.next_tool_index += 1;
+        let native = json!({"itemId": id});
+        let mut events = vec![ProviderEvent::ToolCall {
+            index,
+            id: Some(id.to_string()),
+            name: Some(name.to_string()),
+            arguments: Some(js_json(&input)),
+            provider_executed: true,
+        }];
+        let (content, is_error, result_type) = if item_type == "image_generation_call" {
+            hosted_image_generation_result(item)?
+        } else if let Some(error) = item.get("error").filter(|error| !error.is_null()) {
+            (error.clone(), true, None)
+        } else {
+            (Value::Object(item.clone()), false, None)
+        };
+        events.push(ProviderEvent::ToolResult {
+            id: id.to_string(),
+            name: name.to_string(),
+            content: Box::new(content),
+            is_error,
+            result_type,
+            native: Some(Box::new(native)),
+        });
+        Ok(events)
     }
 
     fn finish_tool_item(
@@ -1345,7 +1647,7 @@ impl ResponsesStreamParser {
                     .get(&resolved)
                     .is_some_and(|state| !state.finalized);
                 if open {
-                    events.extend(self.finish_item(&resolved, item));
+                    events.extend(self.finish_item(&resolved, item)?);
                 }
             }
         }
@@ -2587,6 +2889,295 @@ mod tests {
                 None
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn stream_parser_decodes_hosted_tool_items_and_image_results() {
+        let item = json!({
+            "type": "web_search_call",
+            "id": "ws_1",
+            "status": "completed",
+            "action": {"type": "search", "query": "effect 4"},
+        });
+        let mut parser = ResponsesStreamParser::default();
+        let events = parser
+            .parse_event(&json!({"type": "response.output_item.done", "item": item}).to_string())
+            .unwrap();
+        assert_eq!(events.len(), 2);
+        match &events[0] {
+            ProviderEvent::ToolCall {
+                index: 0,
+                id: Some(id),
+                name: Some(name),
+                arguments: Some(arguments),
+                provider_executed: true,
+            } => {
+                assert_eq!(id, "ws_1");
+                assert_eq!(name, "web_search");
+                assert_eq!(
+                    serde_json::from_str::<Value>(arguments).unwrap(),
+                    json!({"type": "search", "query": "effect 4"})
+                );
+            }
+            other => panic!("unexpected tool call event: {other:?}"),
+        }
+        assert!(matches!(
+            &events[1],
+            ProviderEvent::ToolResult {
+                id,
+                name,
+                content,
+                is_error: false,
+                result_type: None,
+                native: Some(native),
+            } if id == "ws_1"
+                && name == "web_search"
+                && content.as_ref() == &item
+                && native.as_ref() == &json!({"itemId": "ws_1"})
+        ));
+
+        let image_item = json!({
+            "type": "image_generation_call",
+            "id": "ig_1",
+            "status": "completed",
+            "result": "AQID",
+            "output_format": "png",
+        });
+        let events = parser
+            .parse_event(
+                &json!({"type": "response.output_item.done", "item": image_item}).to_string(),
+            )
+            .unwrap();
+        assert!(matches!(
+            &events[1],
+            ProviderEvent::ToolResult { id, name, content, is_error: false, result_type: Some(result_type), native: Some(native) }
+                if id == "ig_1"
+                    && name == "image_generation"
+                    && result_type == "content"
+                    && content.as_ref() == &json!([{
+                        "type": "file",
+                        "uri": "data:image/png;base64,AQID",
+                        "mime": "image/png",
+                    }])
+                    && native.as_ref() == &json!({"itemId": "ig_1"})
+        ));
+
+        let invalid = parser
+            .parse_event(
+                &json!({
+                    "type": "response.output_item.done",
+                    "item": {
+                        "type": "image_generation_call",
+                        "id": "ig_bad",
+                        "status": "completed",
+                        "result": "%%%",
+                    },
+                })
+                .to_string(),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(&invalid, ProviderError::InvalidOutput { message, status: Some(200) } if message.contains("invalid image base64")),
+            "{invalid}"
+        );
+        assert!(!invalid.is_retryable());
+        let malformed = parser
+            .parse_event(
+                &json!({
+                    "type": "response.output_item.done",
+                    "item": {
+                        "type": "image_generation_call",
+                        "id": "ig_bad",
+                        "result": 5,
+                    },
+                })
+                .to_string(),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(&malformed, ProviderError::InvalidOutput { message, .. } if message.contains("malformed image_generation_call")),
+            "{malformed}"
+        );
+    }
+
+    fn hosted_call(
+        id: &str,
+        name: &str,
+        content: Value,
+        is_error: bool,
+        result_type: Option<&str>,
+    ) -> ToolCall {
+        ToolCall::function(id, name, "{}")
+            .with_provider_executed(true)
+            .with_hosted_result(Some(HostedToolResult {
+                content,
+                is_error,
+                result_type: result_type.map(str::to_string),
+                native: Some(json!({"itemId": id})),
+            }))
+    }
+
+    fn hosted_body(config: &ProviderConfig, messages: &[ChatMessage], store: bool) -> Value {
+        build_body(&RequestBody {
+            config,
+            messages,
+            tools: &[],
+            customs: &HashMap::new(),
+            temperature: 0.0,
+            effort: None,
+            verbosity: None,
+            max_output_tokens: None,
+            cache: CacheSetting::None,
+            affinity: None,
+            native: Some(&json!({"store": store})),
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn replays_hosted_tool_items_and_portable_fallbacks() {
+        let config = test_config("openai", "gpt-5.6");
+        let item = json!({"type": "web_search_call", "id": "ws_1", "status": "completed"});
+        for store in [false, true] {
+            let messages = vec![
+                ChatMessage::user("Search."),
+                ChatMessage::assistant_tool_calls(
+                    None,
+                    vec![hosted_call("ws_1", "web_search", item.clone(), false, None)],
+                ),
+                ChatMessage::user("Continue."),
+            ];
+            let body = hosted_body(&config, &messages, store);
+            assert_eq!(
+                body["input"],
+                json!([
+                    {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Search."}]},
+                    item,
+                    {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Continue."}]},
+                ])
+            );
+        }
+
+        let failed = ChatMessage::assistant_tool_calls(
+            None,
+            vec![hosted_call(
+                "ws_failed",
+                "web_search",
+                json!({"code": "search_failed", "message": "Search unavailable"}),
+                true,
+                None,
+            )],
+        );
+        let body = hosted_body(&config, &[failed], true);
+        assert_eq!(
+            body["input"],
+            json!([{
+                "type": "message",
+                "role": "user",
+                "content": [{
+                    "type": "input_text",
+                    "text": "{\"code\":\"search_failed\",\"message\":\"Search unavailable\"}",
+                }],
+            }])
+        );
+
+        let image = ChatMessage::assistant_tool_calls(
+            None,
+            vec![hosted_call(
+                "ig_1",
+                "image_generation",
+                json!([{
+                    "type": "file",
+                    "uri": "data:image/png;base64,AQID",
+                    "mime": "image/png",
+                }]),
+                false,
+                Some("content"),
+            )],
+        );
+        let body = hosted_body(&config, &[image], false);
+        assert_eq!(
+            body["input"],
+            json!([{
+                "type": "message",
+                "role": "user",
+                "content": [{
+                    "type": "input_image",
+                    "image_url": "data:image/png;base64,AQID",
+                    "detail": "auto",
+                }],
+            }])
+        );
+
+        let unknown = json!({"type": "future_call", "id": "future_1", "status": "completed"});
+        let unknown_call = ChatMessage::assistant_tool_calls(
+            None,
+            vec![hosted_call(
+                "future_1",
+                "future",
+                unknown.clone(),
+                false,
+                None,
+            )],
+        );
+        let body = hosted_body(&config, &[unknown_call], true);
+        assert_eq!(
+            body["input"][0]["content"][0]["text"],
+            json!(serde_json::to_string(&unknown).unwrap())
+        );
+
+        let foreign = test_config("xai", "grok");
+        let messages = vec![ChatMessage::assistant_tool_calls(
+            None,
+            vec![hosted_call("ws_1", "web_search", item.clone(), false, None)],
+        )];
+        let body = hosted_body(&foreign, &messages, true);
+        assert_eq!(
+            body["input"][0]["content"][0]["text"],
+            json!(serde_json::to_string(&item).unwrap())
+        );
+    }
+
+    #[test]
+    fn replays_assistant_media_as_portable_image_input() {
+        let config = test_config("openai", "gpt-5.6");
+        let messages = vec![
+            ChatMessage::user("Draw a cat"),
+            ChatMessage {
+                role: "assistant".to_string(),
+                content: Some("Here it is.".to_string()),
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+                images: vec![crate::ImagePart {
+                    url: "data:image/png;base64,AQID".to_string(),
+                    note: String::new(),
+                    native: None,
+                }],
+                reasoning: Vec::new(),
+                text_native: None,
+                compaction: None,
+            },
+            ChatMessage::user("Make it orange"),
+        ];
+        let body = hosted_body(&config, &messages, false);
+        assert_eq!(
+            body["input"],
+            json!([
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Draw a cat"}]},
+                {"type": "message", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": "Here it is."}]},
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{
+                        "type": "input_image",
+                        "image_url": "data:image/png;base64,AQID",
+                        "detail": "auto",
+                    }],
+                },
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Make it orange"}]},
+            ])
         );
     }
 }

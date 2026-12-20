@@ -210,6 +210,7 @@ pub async fn record_function_call(
                     Box::new(stark_store::rollout::HostedToolResultPayload {
                         content: result.content.clone(),
                         is_error: result.is_error,
+                        result_type: result.result_type.clone(),
                         native: result.native.clone(),
                     })
                 }),

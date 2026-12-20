@@ -3725,6 +3725,7 @@ async fn run_agent_inner(
                     name,
                     content,
                     is_error,
+                    result_type,
                     native,
                 }) => attach_hosted_tool_result(
                     &mut calls,
@@ -3732,6 +3733,7 @@ async fn run_agent_inner(
                     name,
                     *content,
                     is_error,
+                    result_type,
                     native.map(|native| *native),
                 ),
                 Ok(ProviderEvent::Compaction { provider, text }) => {
@@ -6727,11 +6729,13 @@ fn attach_hosted_tool_result(
     name: String,
     content: Value,
     is_error: bool,
+    result_type: Option<String>,
     native: Option<Value>,
 ) {
     let hosted_result = Box::new(HostedToolResult {
         content,
         is_error,
+        result_type,
         native,
     });
     if let Some(call) = calls

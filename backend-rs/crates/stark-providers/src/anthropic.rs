@@ -1957,6 +1957,7 @@ impl AnthropicStreamParser {
                 name: name.to_string(),
                 content: Box::new(content),
                 is_error,
+                result_type: None,
                 native: Some(Box::new(native)),
             }]);
         }
@@ -3665,7 +3666,7 @@ mod tests {
         }]);
         assert!(matches!(
             &events[3],
-            ProviderEvent::ToolResult { id, name, content, is_error: false, native: Some(native) }
+            ProviderEvent::ToolResult { id, name, content, is_error: false, result_type: None, native: Some(native) }
                 if id == "srvtoolu_abc"
                     && name == "web_search"
                     && content.as_ref() == &expected_content
@@ -3737,6 +3738,7 @@ mod tests {
                         .with_hosted_result(Some(HostedToolResult {
                             content: json!([{"url": "https://example.com"}]),
                             is_error: false,
+                            result_type: None,
                             native: None,
                         })),
                 ],
@@ -3778,6 +3780,7 @@ mod tests {
                     .with_hosted_result(Some(HostedToolResult {
                         content: json!({}),
                         is_error: false,
+                        result_type: None,
                         native: None,
                     })),
             ],

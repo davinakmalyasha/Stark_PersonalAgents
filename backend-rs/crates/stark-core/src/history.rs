@@ -787,6 +787,7 @@ pub fn entries_from_rollout(lines: &[RolloutLine]) -> Vec<Entry> {
                                     Box::new(HostedToolResult {
                                         content: result.content.clone(),
                                         is_error: result.is_error,
+                                        result_type: result.result_type.clone(),
                                         native: result.native.clone(),
                                     })
                                 }),

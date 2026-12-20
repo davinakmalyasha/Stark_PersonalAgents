@@ -79,6 +79,8 @@ pub struct HostedToolResultPayload {
     #[serde(default, skip_serializing_if = "is_false")]
     pub is_error: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native: Option<Value>,
 }
 

@@ -710,8 +710,11 @@ pub struct ChatCompaction {
 pub struct HostedToolResult {
     pub content: Value,
     pub is_error: bool,
+    /// Upstream `ToolResultValue.type` when it is not `json`/`error`
+    /// (e.g. Responses hosted image results use `content`).
+    pub result_type: Option<String>,
     /// Irreducible replay metadata (upstream `ToolResultPart.native`, e.g.
-    /// Anthropic `{blockType, result}`).
+    /// Anthropic `{blockType, result}` or Responses `{itemId}`).
     pub native: Option<Value>,
 }
 
@@ -1099,6 +1102,7 @@ pub enum ProviderEvent {
         name: String,
         content: Box<Value>,
         is_error: bool,
+        result_type: Option<String>,
         native: Option<Box<Value>>,
     },
     /// Native in-band compaction checkpoint block (Anthropic compaction).

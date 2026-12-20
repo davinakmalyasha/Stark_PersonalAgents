@@ -290,9 +290,12 @@ affinity-based `prompt_cache_key`, and native Responses provider options
 service-tier, reasoning mode/context/summary, allowed-tools choice, context
 management and persistent-reasoning body shape), request generation options
 (`top_p`, `presence_penalty`, `frequency_penalty`) and `toolChoice` from model
-native settings, and maps
-`response.*` item and tool-argument deltas, merged usage, errors and
-completed/incomplete stop reasons into the same canonical events. Reasoning
+native settings, provider-executed hosted tool items (web search, file search,
+code interpreter, MCP, computer use, image generation and hosted clock helpers)
+with native item replay or portable content fallback, generated assistant
+media replay as portable image input, and maps `response.*` item and
+tool-argument deltas, merged usage, errors and completed/incomplete stop
+reasons into the same canonical events. Reasoning
 parts persist their flat provider-native replay state in rollouts and history
 and are replayed only for the producing provider/model/route (upstream
 `canReplay`); OpenAI Chat replays readable reasoning as `reasoning_content`

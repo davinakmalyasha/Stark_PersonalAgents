@@ -100,6 +100,7 @@ impl SurfaceOptions {
 const NAME_PAIRS: &[(&str, &str)] = &[
     ("ask_user_question", "question"),
     ("apply_patch", "patch"),
+    ("spawn_agent", "subagent"),
     ("artifact_create", "opencode_artifact_create"),
     ("artifact_read", "opencode_artifact_read"),
     ("artifact_update", "opencode_artifact_update"),
@@ -722,6 +723,33 @@ fn subagent_schema() -> Value {
     })
 }
 
+/// Upstream `SubagentTool.backgroundResult`: the immediate model-facing
+/// handle returned by the `subagent` tool.
+pub fn subagent_background_result(session_id: &str, wait: bool, join: bool) -> String {
+    [
+        if join {
+            format!(
+                "The subagent is working in the background (sessionID: {session_id}). You will receive a <background-result kind=\"subagent\"> message when it goes idle."
+            )
+        } else {
+            format!(
+                "The subagent is working in the background (sessionID: {session_id}). You will receive a <background-result kind=\"subagent\"> message when it goes idle, and again after each later round of work."
+            )
+        },
+        "DO NOT sleep, poll, proactively check on its progress, or duplicate this subagent's work."
+            .to_string(),
+        if wait {
+            "Keep working on other tasks, or call `wait` when you have nothing else to do."
+        } else {
+            "Work on non-overlapping tasks, or briefly tell the user what you launched and end your response."
+        }
+        .to_string(),
+        "To send it follow-ups or change its instructions while it runs, call subagent again with this sessionID."
+            .to_string(),
+    ]
+    .join("\n")
+}
+
 fn subagent_description(options: &SurfaceOptions) -> String {
     let join = options.subagent_join;
     let wait = options.wait_offered;
@@ -831,7 +859,9 @@ fn override_function(internal: &str, function: &mut Value, full: bool, options: 
         "generate_video" => set(function, VIDEO_DESCRIPTION, video_schema()),
         "cancel" => set_schema(function, cancel_schema()),
         "wait" => set_schema(function, wait_schema()),
-        "subagent" => set(function, &subagent_description(options), subagent_schema()),
+        "subagent" | "spawn_agent" => {
+            set(function, &subagent_description(options), subagent_schema())
+        }
         _ => {}
     }
 }
@@ -857,6 +887,7 @@ pub fn project_spec_with_options(spec: &Value, options: &SurfaceOptions) -> Valu
     let internal = internal_name(&raw);
     function["name"] = json!(model_name(&internal));
     override_function(&internal, function, false, options);
+    apply_subagent_catalog_override(&internal, function);
     out
 }
 
@@ -876,7 +907,31 @@ pub fn project_program_spec(spec: &Value, full: bool, options: &SurfaceOptions) 
     let internal = internal_name(&raw);
     function["name"] = json!(program_name(&internal));
     override_function(&internal, function, full, options);
+    apply_subagent_catalog_override(&internal, function);
     out
+}
+
+/// Preserve the runtime `Available subagents:` hook appended by core onto
+/// the upstream subagent description, dropping the internal marker before
+/// the spec reaches a provider.
+fn apply_subagent_catalog_override(internal: &str, function: &mut Value) {
+    if !matches!(internal, "spawn_agent" | "subagent") {
+        return;
+    }
+    if let Some(catalog) = function
+        .get("x-stark-subagent-catalog")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+    {
+        let base = function["description"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        function["description"] = json!(format!("{base}{catalog}"));
+    }
+    if let Some(object) = function.as_object_mut() {
+        object.remove("x-stark-subagent-catalog");
+    }
 }
 
 /// Apply upstream `modelTools` visibility to a projected tool list. `None`
@@ -1035,6 +1090,50 @@ mod tests {
         assert_eq!(internal_name("opencode.artifact_create"), "artifact_create");
         assert_eq!(program_name("ask_user_question"), "question");
         assert_eq!(program_name("apply_patch"), "patch");
+        assert_eq!(model_name("spawn_agent"), "subagent");
+        assert_eq!(internal_name("subagent"), "spawn_agent");
+    }
+
+    #[test]
+    fn subagent_projection_and_background_handle_match_upstream() {
+        let projected = project_spec_with_options(
+            &spec("spawn_agent"),
+            &SurfaceOptions {
+                wait_offered: true,
+                subagent_join: false,
+                codemode_shell_timeout: false,
+            },
+        );
+        assert_eq!(projected["function"]["name"], json!("subagent"));
+        assert_eq!(
+            projected["function"]["parameters"]["required"],
+            json!(["agent", "description", "prompt"])
+        );
+        assert_eq!(
+            projected["function"]["description"],
+            json!([
+                "Spawns an agent in a child session to work on the specified task.",
+                "Subagents always run in the background: the call returns immediately with a sessionID, and you receive a `<background-result kind=\"subagent\">` message each time the child goes idle, including after later work.",
+                "Keep working on non-overlapping tasks, or call `wait` when you have nothing else to do. Do not sleep, poll, or proactively check on the child's progress.",
+                "New child sessions start with fresh context, so include all relevant context and instructions when you don't pass a sessionID.",
+                "Pass the returned sessionID to continue that specific child conversation. A follow-up to a running child joins its current run.",
+            ]
+            .join("\n"))
+        );
+        assert_eq!(
+            subagent_background_result("del-child", true, false),
+            [
+                "The subagent is working in the background (sessionID: del-child). You will receive a <background-result kind=\"subagent\"> message when it goes idle, and again after each later round of work.",
+                "DO NOT sleep, poll, proactively check on its progress, or duplicate this subagent's work.",
+                "Keep working on other tasks, or call `wait` when you have nothing else to do.",
+                "To send it follow-ups or change its instructions while it runs, call subagent again with this sessionID.",
+            ]
+            .join("\n")
+        );
+        let joined = subagent_background_result("del-child", false, true);
+        assert!(joined.contains("message when it goes idle."));
+        assert!(!joined.contains("later round of work"));
+        assert!(joined.contains("briefly tell the user what you launched and end your response."));
     }
 
     #[test]

@@ -513,90 +513,9 @@ async fn resolve_agent(
 /// requires an available chat model, and validates the variant. Error
 /// strings are the upstream `ResolveRefError.reason` values.
 fn resolve_model_ref(state: &ServerState, input: &str) -> Result<String, CrossSessionError> {
-    let invalid = || {
-        CrossSessionError::Message(format!(
-            "Invalid model \"{input}\". Use \"providerID/modelID\" or \"providerID/modelID#variant\"."
-        ))
-    };
-    let provider_end = input.find('/').ok_or_else(invalid)?;
-    if provider_end == 0 {
-        return Err(invalid());
-    }
-    let provider_id = &input[..provider_end];
-    let rest = &input[provider_end + 1..];
-    let (id, variant) = match rest.split_once('#') {
-        Some((id, variant)) => {
-            if id.is_empty() || variant.is_empty() || variant.contains('#') {
-                return Err(invalid());
-            }
-            (id, Some(variant))
-        }
-        None => {
-            if rest.is_empty() || provider_id.contains('#') {
-                return Err(invalid());
-            }
-            (rest, None)
-        }
-    };
-    if provider_id.contains('#') {
-        return Err(invalid());
-    }
-    let providers = state.config.providers();
-    let Some(provider) = providers.providers.get(provider_id) else {
-        return Err(CrossSessionError::Message(format!(
-            "Model \"{provider_id}/{id}\" is not available. Use the models tool to see what is available."
-        )));
-    };
-    let matching: Vec<&stark_config::ModelSpec> = provider
-        .models
-        .values()
-        .filter(|model| model.id == id)
-        .collect();
-    let Some(model) = matching
-        .iter()
-        .find(|model| model.model_kind() == "chat")
-        .copied()
-    else {
-        if let Some(other) = matching.first() {
-            let kind = match other.model_kind() {
-                "image" => "an image",
-                "video" => "a video",
-                "decision" => "a decision",
-                _ => "",
-            };
-            if !kind.is_empty() {
-                return Err(CrossSessionError::Message(format!(
-                    "Model \"{provider_id}/{id}\" is {kind} model; subagents need a chat model. Use the models tool to find one."
-                )));
-            }
-        }
-        return Err(CrossSessionError::Message(format!(
-            "Model \"{provider_id}/{id}\" is not available. Use the models tool to see what is available."
-        )));
-    };
-    if let Some(variant) = variant
-        && !model
-            .variants
-            .iter()
-            .any(|candidate| candidate.id == variant)
-    {
-        let reason = if model.variants.is_empty() {
-            format!("Model \"{provider_id}/{id}\" has no variants. Omit the variant.")
-        } else {
-            let available = model
-                .variants
-                .iter()
-                .map(|variant| variant.id.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!(
-                "Variant \"{variant}\" is not available for \"{provider_id}/{id}\". Available: {available}."
-            )
-        };
-        return Err(CrossSessionError::Message(reason));
-    }
-    Ok(match variant {
-        Some(variant) => format!("{provider_id}/{id}#{variant}"),
-        None => format!("{provider_id}/{id}"),
-    })
+    state
+        .config
+        .providers()
+        .resolve_model_ref(input)
+        .map_err(CrossSessionError::Message)
 }

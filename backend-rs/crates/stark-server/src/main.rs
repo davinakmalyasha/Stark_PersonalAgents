@@ -287,6 +287,63 @@ struct RunTarget {
     effective: Arc<EffectiveAgent>,
 }
 
+/// Resolve a session's stored `provider/model#variant` model onto an agent's
+/// effective config. Bare ids resolve against the agent's provider and return
+/// the bare id; provider-qualified refs return the canonical ref for run
+/// context/events while the provider client keeps the bare model id.
+pub(crate) fn apply_requested_model(
+    state: &ServerState,
+    effective: &mut EffectiveAgent,
+    requested: &str,
+) -> Option<String> {
+    let requested = requested.trim();
+    if requested.is_empty() {
+        return None;
+    }
+    let parts = stark_core::plugins::parse_model_ref(requested);
+    let requested_provider = parts.provider_id.trim();
+    let provider_id = if requested_provider.is_empty() {
+        effective.provider.trim().to_string()
+    } else {
+        requested_provider.to_string()
+    };
+    let providers = state.config.providers();
+    let canonical_provider = providers.provider_id(&provider_id)?;
+    let provider = providers.providers.get(&canonical_provider)?;
+    let requested_model = parts.id.trim();
+    if requested_model.is_empty() {
+        return None;
+    }
+    let (model_key, model_id) = state
+        .config
+        .resolve_model(&canonical_provider, requested_model)
+        .ok()?;
+    let model = provider.models.get(&model_key)?;
+    effective.provider = canonical_provider.clone();
+    effective.provider_label = provider.label().to_string();
+    effective.base_url = provider.base_url.clone();
+    effective.model_key = model_key;
+    effective.model = model_id.clone();
+    effective.reasoning = model.reasoning;
+    effective.freeform = model.freeform.clone();
+    effective.key_env = provider.key_names();
+    effective.has_key = !state.config.resolve_key(&canonical_provider).is_empty();
+    Some(
+        if requested_provider.is_empty() && parts.variant.is_none() {
+            model_id
+        } else {
+            let mut canonical = format!("{canonical_provider}/{model_id}");
+            if let Some(variant) = parts.variant
+                && !variant.is_empty()
+            {
+                canonical.push('#');
+                canonical.push_str(&variant);
+            }
+            canonical
+        },
+    )
+}
+
 impl ServerState {
     /// Pick a different configured provider with a usable key and model. The
     /// explicit `STARK_FALLBACK_PROVIDER` wins; otherwise the first healthy
@@ -2521,18 +2578,14 @@ fn canvas_target(state: &ServerState, chat: &Value) -> Result<RunTarget, String>
         agent,
     );
     let mut effective = agent.clone();
-    let model = chat["model"]
+    let requested_model = chat["model"]
         .as_str()
         .filter(|model| !model.trim().is_empty())
-        .and_then(|requested| {
-            state
-                .config
-                .resolve_model(&effective.provider, requested)
-                .ok()
-                .map(|(_, model)| model)
-        })
+        .map(str::to_string);
+    let model = requested_model
+        .as_deref()
+        .and_then(|requested| apply_requested_model(state, &mut effective, requested))
         .unwrap_or_else(|| effective.model.clone());
-    effective.model = model.clone();
     let effective = Arc::new(effective);
     Ok(RunTarget {
         chat_id: chat["id"].as_str().unwrap_or("").to_string(),
@@ -3924,6 +3977,38 @@ async fn enqueue_follow_up(
         // schedule occurrence must not attach a second copy.
         return FollowUpOutcome::Queued;
     }
+    // Upstream `SessionInbox.enqueued`: admission publishes the durable item
+    // before any live attach/wake.
+    let (item_type, payload) = match kind {
+        "synthetic" => {
+            let mut payload = json!({"text": input.text});
+            if let Some(description) = metadata.get("description") {
+                payload["description"] = description.clone();
+            }
+            if let Some(inner) = metadata.get("metadata") {
+                payload["metadata"] = inner.clone();
+            }
+            ("synthetic", payload)
+        }
+        "compaction" => ("compaction", json!({})),
+        _ => ("user", json!({"text": input.text})),
+    };
+    emit_session_event(
+        state,
+        &target.chat_id,
+        ServerEvent::new(
+            "session.inbox.enqueued",
+            json!({
+                "sessionID": target.chat_id,
+                "inboxID": input.id,
+                "item": {
+                    "type": item_type,
+                    "payload": payload,
+                    "delivery": delivery.as_str(),
+                },
+            }),
+        ),
+    );
     if state.runs.is_running(&target.chat_id) {
         let attached = match delivery {
             Delivery::Steer => state.runs.steer(&target.chat_id, input.clone()),
@@ -31757,5 +31842,228 @@ mod history_projection_tests {
         let text = response.0["messages"].to_string();
         assert!(text.contains("seeded"), "{text}");
         assert!(text.contains("rollout note"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn subagent_tool_child_delivers_synthetic_background_result_to_parent() {
+        use axum::body::Body;
+        use axum::http::header;
+        use axum::response::Response;
+        use axum::routing::post;
+        use stark_store::rollout::{EventMsgPayload, RolloutItem};
+
+        async fn mock_provider(
+            axum::extract::State(requests): axum::extract::State<Arc<Mutex<Vec<Value>>>>,
+            Json(body): Json<Value>,
+        ) -> Response {
+            let messages = body
+                .get("messages")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter(|message| message["role"] != "system")
+                        .map(Value::to_string)
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .unwrap_or_default();
+            requests.lock().unwrap().push(body);
+            let sse = |payload: Vec<Value>| {
+                let mut out = String::new();
+                for item in payload {
+                    out.push_str(&format!("data: {item}\n\n"));
+                }
+                out.push_str("data: [DONE]\n\n");
+                Response::builder()
+                    .header(header::CONTENT_TYPE, "text/event-stream")
+                    .body(Body::from(out))
+                    .unwrap()
+            };
+            if messages.contains("You are a subagent spawned by another session.") {
+                return sse(vec![
+                    json!({"choices":[{"delta":{"content":"Child done"}}]}),
+                    json!({"choices":[{"delta":{},"finish_reason":"stop"}]}),
+                ]);
+            }
+            if messages.contains("background-result") {
+                return sse(vec![
+                    json!({"choices":[{"delta":{"content":"Parent saw report"}}]}),
+                    json!({"choices":[{"delta":{},"finish_reason":"stop"}]}),
+                ]);
+            }
+            if messages.contains("\"role\":\"tool\"") || messages.contains("\"role\": \"tool\"") {
+                return sse(vec![
+                    json!({"choices":[{"delta":{"content":"Parent launched"}}]}),
+                    json!({"choices":[{"delta":{},"finish_reason":"stop"}]}),
+                ]);
+            }
+            if messages.contains("You name conversations") {
+                return sse(vec![
+                    json!({"choices":[{"delta":{"content":"Child review"}}]}),
+                    json!({"choices":[{"delta":{},"finish_reason":"stop"}]}),
+                ]);
+            }
+            sse(vec![
+                json!({"choices":[{"delta":{"tool_calls":[{
+                    "index": 0,
+                    "id": "call-subagent",
+                    "function": {
+                        "name": "subagent",
+                        "arguments": "{\"agent\":\"general\",\"description\":\"child review\",\"prompt\":\"do child work\"}"
+                    }
+                }]},"finish_reason":null}]}),
+                json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+            ])
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let app = Router::new()
+            .route("/chat/completions", post(mock_provider))
+            .with_state(requests.clone());
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = group_test_state(dir.path(), format!("http://{address}")).await;
+        let parent_chat = state
+            .store
+            .create_chat(
+                "ws-harness",
+                &dir.path().to_string_lossy(),
+                "Parent",
+                "mock",
+            )
+            .await
+            .unwrap();
+        let parent_chat_id = parent_chat["id"].as_str().unwrap().to_string();
+        state
+            .store
+            .set_chat_agent(&parent_chat_id, "developer")
+            .await
+            .unwrap();
+        let (status, _) = run_command_handler(
+            State(state.clone()),
+            Path(parent_chat_id.clone()),
+            Json(RunCommand {
+                prompt: "delegate the review".to_string(),
+                model: "mock".to_string(),
+                temperature: 0.0,
+                workspace_path: dir.path().to_string_lossy().to_string(),
+                workspace_id: "ws-harness".to_string(),
+                chat_id: parent_chat_id.clone(),
+                attachments: Vec::new(),
+                agent: "developer".to_string(),
+                command_id: None,
+                id: None,
+                delivery: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, StatusCode::ACCEPTED);
+        for _ in 0..400 {
+            if !state.runs.is_running(&parent_chat_id) {
+                let agents = AgentStore::open(dir.path()).await.unwrap();
+                if agents
+                    .list(None)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|agent| agent.kind == stark_core::SUBAGENT_TOOL_KIND)
+                {
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+
+        let agents = AgentStore::open(dir.path()).await.unwrap();
+        let child = agents
+            .list(None)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|agent| agent.kind == stark_core::SUBAGENT_TOOL_KIND)
+            .expect("subagent child record");
+        assert_eq!(child.scope, "general");
+        assert_eq!(child.role, "General");
+        assert_eq!(child.nickname, "child review");
+        assert_eq!(child.status, "queued");
+        let child_chat = state.store.get_chat(&child.chat_id).await.unwrap().unwrap();
+        assert_eq!(child_chat["parentChatId"], json!(parent_chat_id));
+        assert_eq!(child_chat["title"], json!("child review"));
+        assert_eq!(child_chat["agentKey"], json!("general"));
+
+        assert!(agents.claim(&child.id).await.unwrap());
+        assert!(
+            crate::durable_agents::spawn_agent_run(state.clone(), agents.clone(), child.clone())
+                .await
+        );
+        let mut synthetic = None;
+        for _ in 0..600 {
+            if let Some(path) = stark_store::rollout::find_rollout(dir.path(), &parent_chat_id) {
+                let lines = stark_store::rollout::read_rollout(&path);
+                synthetic = lines.into_iter().find_map(|line| match line.item {
+                    RolloutItem::EventMsg {
+                        payload:
+                            EventMsgPayload::Synthetic {
+                                text,
+                                description,
+                                metadata,
+                            },
+                    } => Some((text, description, metadata)),
+                    _ => None,
+                });
+                if synthetic.is_some() && !state.runs.is_running(&parent_chat_id) {
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let (text, description, metadata) = synthetic.expect("parent synthetic report");
+        assert_eq!(
+            text,
+            format!(
+                "<background-result kind=\"subagent\" sessionID=\"{}\" state=\"completed\" description=\"child review\">\nChild done\n</background-result>",
+                child.chat_id
+            )
+        );
+        assert_eq!(description.as_deref(), Some("child review"));
+        assert_eq!(
+            metadata,
+            Some(json!({
+                "source": "subagent",
+                "childID": child.chat_id,
+                "agent": "General",
+                "state": "completed",
+            }))
+        );
+        let child_finished = agents.get(&child.id).await.unwrap().unwrap();
+        assert_eq!(child_finished.status, "completed");
+        let job = stark_tools::job_registry::JobRegistry::for_root(dir.path())
+            .get(&child.chat_id)
+            .expect("subagent job row");
+        assert_eq!(job.status, stark_tools::job_registry::JobStatus::Completed);
+        let bodies: Vec<String> = requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(Value::to_string)
+            .collect();
+        assert!(
+            bodies.iter().any(|body| body
+                .contains("You are a subagent spawned by another session.\\ndo child work")),
+            "{bodies:?}"
+        );
+        assert!(
+            bodies
+                .iter()
+                .any(|body| body.contains("<background-result kind=\\\"subagent\\\"")),
+            "{bodies:?}"
+        );
     }
 }

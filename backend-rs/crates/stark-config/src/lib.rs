@@ -583,6 +583,97 @@ impl ProvidersFile {
         })
     }
 
+    /// Upstream `Model.resolveRef`: parses `providerID/modelID[#variant]`,
+    /// requires an available chat model, and validates the variant. Error
+    /// strings are the upstream `ResolveRefError.reason` values.
+    pub fn resolve_model_ref(&self, input: &str) -> Result<String, String> {
+        let invalid = || {
+            format!(
+                "Invalid model \"{input}\". Use \"providerID/modelID\" or \"providerID/modelID#variant\"."
+            )
+        };
+        let provider_end = input.find('/').ok_or_else(invalid)?;
+        if provider_end == 0 {
+            return Err(invalid());
+        }
+        let provider_id = &input[..provider_end];
+        let rest = &input[provider_end + 1..];
+        let (id, variant) = match rest.split_once('#') {
+            Some((id, variant)) => {
+                if id.is_empty() || variant.is_empty() || variant.contains('#') {
+                    return Err(invalid());
+                }
+                (id, Some(variant))
+            }
+            None => {
+                if rest.is_empty() || provider_id.contains('#') {
+                    return Err(invalid());
+                }
+                (rest, None)
+            }
+        };
+        if provider_id.contains('#') {
+            return Err(invalid());
+        }
+        let Some(provider) = self.providers.get(provider_id) else {
+            return Err(format!(
+                "Model \"{provider_id}/{id}\" is not available. Use the models tool to see what is available."
+            ));
+        };
+        let matching: Vec<&ModelSpec> = provider
+            .models
+            .values()
+            .filter(|model| model.id == id)
+            .collect();
+        let Some(model) = matching
+            .iter()
+            .find(|model| model.model_kind() == "chat")
+            .copied()
+        else {
+            if let Some(other) = matching.first() {
+                let kind = match other.model_kind() {
+                    "image" => "an image",
+                    "video" => "a video",
+                    "decision" => "a decision",
+                    _ => "",
+                };
+                if !kind.is_empty() {
+                    return Err(format!(
+                        "Model \"{provider_id}/{id}\" is {kind} model; subagents need a chat model. Use the models tool to find one."
+                    ));
+                }
+            }
+            return Err(format!(
+                "Model \"{provider_id}/{id}\" is not available. Use the models tool to see what is available."
+            ));
+        };
+        if let Some(variant) = variant
+            && !model
+                .variants
+                .iter()
+                .any(|candidate| candidate.id == variant)
+        {
+            let reason = if model.variants.is_empty() {
+                format!("Model \"{provider_id}/{id}\" has no variants. Omit the variant.")
+            } else {
+                let available = model
+                    .variants
+                    .iter()
+                    .map(|variant| variant.id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(
+                    "Variant \"{variant}\" is not available for \"{provider_id}/{id}\". Available: {available}."
+                )
+            };
+            return Err(reason);
+        }
+        Ok(match variant {
+            Some(variant) => format!("{provider_id}/{id}#{variant}"),
+            None => format!("{provider_id}/{id}"),
+        })
+    }
+
     fn default_model(
         &self,
         provider_id: &str,
@@ -2241,6 +2332,89 @@ mod tests {
                 .resolve_model("opencode", "automatic fallback")
                 .unwrap(),
             ("flash".to_string(), "deepseek-v4.1-flash".to_string())
+        );
+    }
+
+    #[test]
+    fn resolve_model_ref_matches_upstream_errors_and_canonicalizes() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().join(".deep_agents/config");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::write(
+            config_dir.join("providers.json"),
+            serde_json::json!({
+                "version": 1,
+                "active": "test",
+                "providers": {
+                    "test": {
+                        "base_url": "https://example.invalid/v1",
+                        "default_model": "chat",
+                        "models": {
+                            "chat": {"id": "chat"},
+                            "variants": {
+                                "id": "variants",
+                                "variants": [{"id": "fast"}]
+                            },
+                            "plain": {"id": "plain"},
+                            "painter": {"id": "painter", "type": "image"},
+                            "classifier": {"id": "classifier", "type": "decision"}
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let providers = ConfigStore::open(dir.path()).providers();
+        assert_eq!(
+            providers.resolve_model_ref("test/chat").unwrap(),
+            "test/chat"
+        );
+        assert_eq!(
+            providers.resolve_model_ref("test/variants#fast").unwrap(),
+            "test/variants#fast"
+        );
+        for raw in [
+            "not-a-ref",
+            "/chat",
+            "test/",
+            "test/chat#",
+            "test/a#b#c",
+            "te#st/chat",
+        ] {
+            assert_eq!(
+                providers.resolve_model_ref(raw).unwrap_err(),
+                format!(
+                    "Invalid model \"{raw}\". Use \"providerID/modelID\" or \"providerID/modelID#variant\"."
+                ),
+                "{raw}"
+            );
+        }
+        assert_eq!(
+            providers.resolve_model_ref("test/missing").unwrap_err(),
+            "Model \"test/missing\" is not available. Use the models tool to see what is available."
+        );
+        assert_eq!(
+            providers.resolve_model_ref("other/chat").unwrap_err(),
+            "Model \"other/chat\" is not available. Use the models tool to see what is available."
+        );
+        assert_eq!(
+            providers.resolve_model_ref("test/painter").unwrap_err(),
+            "Model \"test/painter\" is an image model; subagents need a chat model. Use the models tool to find one."
+        );
+        assert_eq!(
+            providers.resolve_model_ref("test/classifier").unwrap_err(),
+            "Model \"test/classifier\" is a decision model; subagents need a chat model. Use the models tool to find one."
+        );
+        assert_eq!(
+            providers.resolve_model_ref("test/plain#high").unwrap_err(),
+            "Model \"test/plain\" has no variants. Omit the variant."
+        );
+        assert_eq!(
+            providers
+                .resolve_model_ref("test/variants#slow")
+                .unwrap_err(),
+            "Variant \"slow\" is not available for \"test/variants\". Available: fast."
         );
     }
 

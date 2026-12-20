@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
-use stark_contract::ServerEvent;
+use stark_contract::{Delivery, RunInput, ServerEvent};
 use stark_core::{RunContext, run_agent};
 use stark_orchestration::RunClaim;
 use stark_store::{AgentRecord, AgentStore};
@@ -19,8 +19,8 @@ use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    RUN_EVENT_CAPACITY, RunTarget, ServerState, agent_registry, job_hook, sleep_or_shutdown,
-    spawn_canvas_notification,
+    RUN_EVENT_CAPACITY, RunTarget, ServerState, agent_registry, enqueue_follow_up, job_hook,
+    sleep_or_shutdown, spawn_canvas_notification,
 };
 
 pub(crate) async fn agent_loop(state: ServerState, shutdown: CancellationToken) {
@@ -91,13 +91,31 @@ async fn agent_target(state: &ServerState, agent: &AgentRecord) -> Result<RunTar
     // Stored agents may carry a legacy alias ("coder", "dev", "frontend"), or
     // a custom key. Resolve through the one registry.
     let registry = agent_registry(state);
-    let effective = registry
+    let mut effective = registry
         .get(&agent.scope)
         .cloned()
         .ok_or_else(|| format!("agent '{}' no longer exists", agent.scope))?;
     let scope = effective.key.clone();
-    // Config is authoritative. The stored `agent.model` is a snapshot from
-    // creation time and may reference a provider the app no longer uses.
+    // The child's session row carries the active model (agent default,
+    // inherited parent model, or explicit override). Apply it when it still
+    // resolves, otherwise keep the agent's configured model.
+    let chat_model = state
+        .store
+        .get_chat(&agent.chat_id)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|chat| {
+            chat.get("model")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .filter(|model| !model.trim().is_empty())
+        .or_else(|| (!agent.model.trim().is_empty()).then(|| agent.model.clone()));
+    let model = chat_model
+        .as_deref()
+        .and_then(|requested| crate::apply_requested_model(state, &mut effective, requested))
+        .unwrap_or_else(|| effective.model.clone());
     Ok(RunTarget {
         chat_id: agent.chat_id.clone(),
         workspace_id: agent.workspace_id.clone(),
@@ -106,7 +124,7 @@ async fn agent_target(state: &ServerState, agent: &AgentRecord) -> Result<RunTar
         role: (!agent.role.is_empty())
             .then(|| agent.role.clone())
             .or_else(|| Some(effective.display.clone())),
-        model: effective.model.clone(),
+        model,
         temperature: 0.2,
         depth: agent.depth.max(0) as u32,
         agent_id: Some(agent.id.clone()),
@@ -206,6 +224,7 @@ pub(crate) async fn spawn_agent_run(
     stark_core::register_agent_cancel(&agent.id, cancel.clone());
     let manager = state.runs.clone();
     let done_tx = tx.clone();
+    let report_state = state.clone();
     let canvas_state = state.clone();
     let canvas_chat = target.chat_id.clone();
     let worktree_path = agent.worktree_path.clone();
@@ -297,11 +316,143 @@ pub(crate) async fn spawn_agent_run(
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             }
         }
-        // The parent result is a mailbox row; notify_parent queues the parent
-        // in the same transaction. A live parent is requeued by its own
-        // finish_with_ack.
-        let _ = store.notify_parent(&agent, &full_report, status).await;
+        // Upstream `subagent` children report through a synthetic parent inbox
+        // notice (`<background-result kind="subagent">`); legacy durable
+        // multi-agent children keep the `[AGENT RESULT]` mailbox row.
+        if agent.kind == stark_core::SUBAGENT_TOOL_KIND {
+            deliver_subagent_report(&report_state, &agent, &report, error.as_deref(), status).await;
+        } else {
+            // The parent result is a mailbox row; notify_parent queues the
+            // parent in the same transaction. A live parent is requeued by
+            // its own finish_with_ack.
+            let _ = store.notify_parent(&agent, &full_report, status).await;
+        }
         spawn_canvas_notification(canvas_state, canvas_chat, report, status);
     });
     true
+}
+
+/// Deliver an upstream `SubagentCompletion.deliver` report for a
+/// `subagent`-tool child: `<background-result kind="subagent" ...>` as a
+/// steer-delivered synthetic inbox notice on the parent session, with
+/// `{source:"subagent", childID, agent, state}` metadata.
+async fn deliver_subagent_report(
+    state: &ServerState,
+    child: &AgentRecord,
+    report: &str,
+    error: Option<&str>,
+    status: &str,
+) {
+    const NO_TEXT: &str = "Subagent completed without a text response.";
+    let Some(parent_id) = child.parent_id.as_deref() else {
+        return;
+    };
+    let store = match AgentStore::open(&state.harness_root).await {
+        Ok(store) => store,
+        Err(_) => return,
+    };
+    let parent = match store.get(parent_id).await {
+        Ok(Some(parent)) => parent,
+        _ => return,
+    };
+    let child = store
+        .get(&child.id)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| child.clone());
+    let child_chat_id = child.chat_id.clone();
+    let parent_chat_id = parent.chat_id;
+    if crate::is_stopping(&parent_chat_id) || crate::is_stopping(&child_chat_id) {
+        return;
+    }
+    let state_word = match status {
+        "completed" => "completed",
+        "failed" | "error" => "error",
+        "cancelled" | "interrupted" | "aborted" => "cancelled",
+        other => other,
+    };
+    let body = match status {
+        "completed" => {
+            if report.trim().is_empty() {
+                NO_TEXT.to_string()
+            } else {
+                report.to_string()
+            }
+        }
+        "failed" | "error" => error
+            .filter(|error| !error.trim().is_empty())
+            .map(str::to_string)
+            .or_else(|| (!report.trim().is_empty()).then(|| report.to_string()))
+            .unwrap_or_else(|| "Subagent failed".to_string()),
+        "cancelled" | "interrupted" | "aborted" => {
+            if !report.trim().is_empty() {
+                report.to_string()
+            } else if let Some(error) = error.filter(|error| !error.trim().is_empty()) {
+                error.to_string()
+            } else {
+                "Subagent cancelled".to_string()
+            }
+        }
+        _ => report.to_string(),
+    };
+    let description = child.nickname.clone();
+    let agent = child.role.clone();
+    let text = format!(
+        "<background-result kind=\"subagent\" sessionID=\"{child_chat_id}\" state=\"{state_word}\" description=\"{description}\">\n{body}\n</background-result>"
+    );
+    let job_id = child_chat_id.clone();
+    let registry = stark_tools::job_registry::JobRegistry::for_root(state.harness_root.clone());
+    if registry.get(&job_id).is_some() {
+        let job_status = match state_word {
+            "completed" => stark_tools::job_registry::JobStatus::Completed,
+            "error" => stark_tools::job_registry::JobStatus::Error,
+            "cancelled" => stark_tools::job_registry::JobStatus::Cancelled,
+            _ => stark_tools::job_registry::JobStatus::Running,
+        };
+        registry.update(
+            &job_id,
+            job_status,
+            (state_word == "completed").then(|| body.clone()),
+            error.map(str::to_string),
+        );
+    }
+    let Ok(Some(chat)) = state.store.get_chat(&parent_chat_id).await else {
+        return;
+    };
+    let Ok(target) = crate::canvas_target(state, &chat) else {
+        return;
+    };
+    let short = &uuid::Uuid::new_v4().simple().to_string()[..12];
+    let outcome = enqueue_follow_up(
+        state,
+        &target,
+        RunInput {
+            id: format!("subagent-{short}"),
+            text,
+            images: Vec::new(),
+        },
+        "synthetic",
+        Delivery::Steer,
+        json!({
+            "description": description,
+            "metadata": {
+                "source": "subagent",
+                "childID": child_chat_id,
+                "agent": agent,
+                "state": state_word,
+            }
+        }),
+    )
+    .await;
+    if matches!(
+        outcome,
+        crate::FollowUpOutcome::Rejected | crate::FollowUpOutcome::Stopped
+    ) {
+        tracing::warn!(
+            "subagent report for {} could not be admitted to parent {}",
+            child_chat_id,
+            parent_chat_id
+        );
+    }
 }

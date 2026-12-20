@@ -22,7 +22,7 @@ use tokio_util::sync::CancellationToken;
 pub mod agent_registry;
 mod agent_tools;
 
-pub use agent_tools::{has_codemode_marker, session_join_pending};
+pub use agent_tools::{SUBAGENT_TOOL_KIND, has_codemode_marker, session_join_pending};
 mod agents;
 mod agents_tools;
 pub mod canvas;
@@ -252,6 +252,8 @@ pub struct ChildRunHandle {
     pub latest: Arc<Mutex<Option<AppState>>>,
     pub cancel: CancellationToken,
     pub started_at: String,
+    pub steering: Arc<Mutex<VecDeque<RunInput>>>,
+    pub follow_up: Arc<Mutex<VecDeque<RunInput>>>,
 }
 
 static CHILD_RUNS: OnceLock<Mutex<HashMap<String, ChildRunHandle>>> = OnceLock::new();
@@ -269,6 +271,8 @@ fn register_child_run(ctx: &RunContext) {
                 latest: ctx.latest.clone(),
                 cancel: ctx.cancel.clone(),
                 started_at: chrono::Utc::now().to_rfc3339(),
+                steering: ctx.steering.clone(),
+                follow_up: ctx.follow_up.clone(),
             },
         );
     }
@@ -1482,9 +1486,61 @@ fn hide_subagent_tools(specs: Vec<Value>, delegate: bool) -> Vec<Value> {
                 .and_then(Value::as_str)
                 .or_else(|| spec.get("name").and_then(Value::as_str))
                 .unwrap_or("");
-            name != "spawn_agent"
+            name != "spawn_agent" && name != "subagent"
         })
         .collect()
+}
+
+/// Upstream `subagent` context hook: append the sorted available-subagent
+/// list to the tool description. The marker is consumed by model-tool
+/// projection so the provider sees only the finished description.
+fn annotate_subagent_catalog_with_registry(
+    specs: &mut [Value],
+    registry: &AgentRegistry,
+    denied: bool,
+) {
+    if denied {
+        return;
+    }
+    let Some(function) = specs.iter_mut().find_map(|spec| {
+        (&spec["function"]["name"] == "spawn_agent")
+            .then(|| spec.get_mut("function"))
+            .flatten()
+    }) else {
+        return;
+    };
+    let mut available: Vec<&stark_config::EffectiveAgent> = registry
+        .list()
+        .iter()
+        .filter(|agent| agent.ui_visible && !crate::agent_tools::subagent_primary(agent))
+        .collect();
+    available.sort_by(|left, right| left.key.cmp(&right.key));
+    if available.is_empty() {
+        return;
+    }
+    let mut catalog = "\n\nAvailable subagents:".to_string();
+    for agent in available {
+        let text = agent.description.trim();
+        let text = if text.is_empty() {
+            "This subagent should only be called when explicitly requested."
+        } else {
+            text
+        };
+        catalog.push_str(&format!("\n- {}: {text}", agent.key));
+    }
+    function["x-stark-subagent-catalog"] = json!(catalog);
+}
+
+async fn annotate_subagent_catalog(specs: &mut [Value], ctx: &RunContext) {
+    let denied = match &ctx.permission_asker {
+        Some(asker) => asker
+            .is_action_denied(&ctx.chat_id, Some(ctx.scope.clone()), "subagent")
+            .await
+            .unwrap_or(false),
+        None => false,
+    };
+    let registry = AgentRegistry::open(ctx.store.harness_root());
+    annotate_subagent_catalog_with_registry(specs, &registry, denied);
 }
 
 fn spec_names(specs: &[Value]) -> Vec<String> {
@@ -1805,6 +1861,11 @@ pub async fn preview_system_prompt(
     crate::machine_tools::push_machine_tool_specs(&mut tool_specs);
     crate::push_server_tool_specs(&mut tool_specs);
     crate::websearch_tool::push_websearch_spec(&mut tool_specs);
+    annotate_subagent_catalog_with_registry(
+        &mut tool_specs,
+        &AgentRegistry::open(harness_root),
+        false,
+    );
     let tool_names = visible_tool_names(&tool_specs, &agent.model);
     let persona = agent
         .persona
@@ -2252,6 +2313,7 @@ async fn run_agent_inner(
     crate::machine_tools::push_machine_tool_specs(&mut initial_tool_specs);
     crate::push_server_tool_specs(&mut initial_tool_specs);
     crate::websearch_tool::push_websearch_spec(&mut initial_tool_specs);
+    annotate_subagent_catalog(&mut initial_tool_specs, &ctx).await;
     let initial_tool_names = visible_tool_names(&initial_tool_specs, &ctx.model);
     // InstructionState.prepare runs before input promotion: any rendered
     // update lands ahead of the user turn as a chronological system entry.
@@ -2811,6 +2873,7 @@ async fn run_agent_inner(
                 }
             }
         }
+        annotate_subagent_catalog(&mut tool_specs, &ctx).await;
         if previous_tool_count.is_some_and(|previous| previous != tool_specs.len()) {
             timing.record_tools_change();
         }
@@ -3763,7 +3826,14 @@ async fn run_agent_inner(
             if !final_text.is_empty() {
                 messages.push(ChatMessage::assistant(&final_text));
             }
-            let mut next_follow_up = ctx.follow_up.lock().unwrap().pop_front();
+            // Idle boundary (upstream drain): steers take priority; otherwise
+            // exactly one queued item delivers before reevaluating idle.
+            let mut next_follow_up = ctx
+                .steering
+                .lock()
+                .unwrap()
+                .pop_front()
+                .or_else(|| ctx.follow_up.lock().unwrap().pop_front());
             if next_follow_up.is_none() && ctx.depth == 0 {
                 // `experimental.idle` hook (goal judge): runs when the
                 // session would go idle with nothing pending. admitted
@@ -4368,6 +4438,19 @@ async fn run_agent_inner(
                 }
             } else if call.function.name == "structured_output" {
                 agent_tools::structured_output(&ctx, &args).await
+            } else if call.function.name == "subagent"
+                || (call.function.name == "spawn_agent"
+                    && agent_tools::is_subagent_tool_args(&args))
+            {
+                if ctx.config.as_ref().is_some_and(|config| !config.can_spawn) {
+                    ToolOutcome::err("this agent is not allowed to manage child agents")
+                } else if let Some(reason) =
+                    stark_tools::plan_mode_denial(&mode, "spawn_agent", &args)
+                {
+                    ToolOutcome::err(reason)
+                } else {
+                    agent_tools::subagent_tool(&ctx, &args).await
+                }
             } else if matches!(
                 call.function.name.as_str(),
                 "spawn_agent"
@@ -8997,6 +9080,137 @@ return await tools.read({ file_path: "a.txt" })"#;
         );
     }
 
+    #[derive(Clone)]
+    struct IdleSteerState {
+        requests: Arc<Mutex<Vec<Value>>>,
+        store: ChatStore,
+        steering: Arc<Mutex<VecDeque<RunInput>>>,
+    }
+
+    async fn mock_idle_steer_provider(
+        axum::extract::State(state): axum::extract::State<IdleSteerState>,
+        Json(body): Json<Value>,
+    ) -> Response {
+        let turn = {
+            let mut requests = state.requests.lock().unwrap();
+            requests.push(body);
+            requests.len()
+        };
+        let content = if turn == 1 {
+            state
+                .store
+                .admit_input(
+                    "idle-steer-chat",
+                    "steer-idle",
+                    "prompt",
+                    "steer",
+                    "follow up at idle",
+                    &json!({}),
+                    None,
+                )
+                .await
+                .unwrap();
+            state.steering.lock().unwrap().push_back(RunInput {
+                id: "steer-idle".to_string(),
+                text: "follow up at idle".to_string(),
+                images: Vec::new(),
+            });
+            "First answer"
+        } else {
+            "Second answer"
+        };
+        let mut body = String::new();
+        for item in [
+            json!({"choices":[{"delta":{"content":content}}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"stop"}]}),
+        ] {
+            body.push_str("data: ");
+            body.push_str(&item.to_string());
+            body.push_str("\n\n");
+        }
+        body.push_str("data: [DONE]\n\n");
+        Response::builder()
+            .header(header::CONTENT_TYPE, "text/event-stream")
+            .body(Body::from(body))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn steer_arriving_during_final_step_drains_at_idle_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChatStore::open(dir.path()).await.unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let steering = Arc::new(Mutex::new(VecDeque::new()));
+        let state = IdleSteerState {
+            requests: requests.clone(),
+            store: store.clone(),
+            steering: steering.clone(),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = Router::new()
+            .route("/chat/completions", post(mock_idle_steer_provider))
+            .with_state(state);
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let provider = Provider::new(ProviderConfig {
+            mode: "deepseek".to_string(),
+            base_url: format!("http://{address}"),
+            api_key: "test".to_string(),
+            model: "mock".to_string(),
+        })
+        .unwrap();
+        let (tx, _rx) = broadcast::channel(256);
+        let latest = Arc::new(Mutex::new(None));
+        let ctx = RunContext {
+            group: None,
+            chat_id: "idle-steer-chat".to_string(),
+            workspace_id: "ws-harness".to_string(),
+            workspace: dir.path().to_path_buf(),
+            role: Some("Developer".to_string()),
+            scope: "developer".to_string(),
+            depth: 0,
+            file_access: crate::FileAccess::Write,
+            model: "mock".to_string(),
+            temperature: 0.0,
+            images: Vec::new(),
+            provider,
+            store: store.clone(),
+            questions: Arc::new(QuestionBroker::new()),
+            tx,
+            latest: latest.clone(),
+            steering,
+            follow_up: Arc::new(Mutex::new(VecDeque::new())),
+            checkpoint: None,
+            cancel: CancellationToken::new(),
+            config: None,
+            on_job_done: None,
+            permission_asker: None,
+            message_id: None,
+            tool_call_id: None,
+        };
+        run_agent(ctx, "Start".to_string()).await.unwrap();
+        {
+            let requests = requests.lock().unwrap();
+            assert_eq!(requests.len(), 2, "{requests:?}");
+            let second = requests[1]["messages"].to_string();
+            assert!(second.contains("follow up at idle"), "{second}");
+        }
+        assert!(
+            store
+                .list_inputs("idle-steer-chat")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let report = latest.lock().unwrap().as_ref().unwrap().outputs["agent_report"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(report, "Second answer");
+    }
+
     #[tokio::test]
     async fn skill_follow_up_records_skill_message_and_event() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -11318,6 +11532,44 @@ return await tools.read({ file_path: "a.txt" })"#;
         assert_eq!(
             store.chat_mode("plan-chat").await.unwrap().as_deref(),
             Some("build")
+        );
+    }
+
+    #[test]
+    fn subagent_description_lists_available_agents_after_projection() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = AgentRegistry::open(dir.path());
+        let mut specs = stark_tools::tool_specs_for_scope("build", "developer");
+        annotate_subagent_catalog_with_registry(&mut specs, &registry, false);
+        let projected = stark_contract::model_tool::project_specs(&specs, "mock");
+        let tool = projected
+            .iter()
+            .find(|spec| spec["function"]["name"] == "subagent")
+            .expect("projected subagent");
+        assert!(
+            tool["function"].get("x-stark-subagent-catalog").is_none(),
+            "internal catalog marker leaked to provider"
+        );
+        let description = tool["function"]["description"].as_str().unwrap();
+        assert!(description.starts_with("Spawns an agent in a child session"));
+        assert!(description.contains("\n\nAvailable subagents:\n- developer: "));
+        assert!(description.contains("\n- explore: Read-only codebase mapping and findings."));
+        assert!(description.contains("\n- general: "));
+        assert!(!description.contains("orchestrator"));
+        assert!(!description.contains("devops"));
+
+        let mut denied_specs = stark_tools::tool_specs_for_scope("build", "developer");
+        annotate_subagent_catalog_with_registry(&mut denied_specs, &registry, true);
+        let denied = stark_contract::model_tool::project_specs(&denied_specs, "mock");
+        let denied_tool = denied
+            .iter()
+            .find(|spec| spec["function"]["name"] == "subagent")
+            .expect("denied projected subagent");
+        assert!(
+            !denied_tool["function"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("Available subagents")
         );
     }
 }

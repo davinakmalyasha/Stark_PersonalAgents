@@ -1737,7 +1737,546 @@ async fn llm_call(ctx: &RunContext, input: &Value) -> Result<Value, String> {
     }
 }
 
+/// AgentRecord kind used by the upstream `subagent` tool. The server's
+/// completion path turns these children into `<background-result
+/// kind="subagent">` synthetic notices instead of the legacy
+/// `[AGENT RESULT]` mailbox row.
+pub const SUBAGENT_TOOL_KIND: &str = "subagent_tool";
+
+const SUBAGENT_PROMPT_PREFIX: &str = "You are a subagent spawned by another session.\n";
+
+/// Whether a `spawn_agent` call carries the upstream `subagent` tool's
+/// argument shape (kept for direct internal callers/tests; providers see
+/// the effective `subagent` name).
+pub(crate) fn is_subagent_tool_args(args: &Value) -> bool {
+    args.get("prompt").is_some()
+        || args.get("description").is_some()
+        || args.get("sessionID").is_some()
+        || (args.get("agent").is_some() && args.get("task_name").is_none())
+}
+
+/// Canonical `providerID/modelID` reference for an effective agent.
+fn canonical_agent_model(agent: &stark_config::EffectiveAgent) -> String {
+    let model = agent.model.trim();
+    if model.is_empty() {
+        return String::new();
+    }
+    if model.contains('/') {
+        return model.to_string();
+    }
+    if agent.provider.trim().is_empty() {
+        model.to_string()
+    } else {
+        format!("{}/{}", agent.provider.trim(), model)
+    }
+}
+
+/// Upstream `agent.model`: only an explicitly configured model counts as the
+/// agent's own. Stark always resolves a provider default onto EffectiveAgent,
+/// so agents without an explicit model fall back to the parent's model.
+fn configured_agent_model(
+    ctx: &RunContext,
+    agent: &stark_config::EffectiveAgent,
+) -> Option<String> {
+    stark_config::ConfigStore::open(ctx.store.harness_root())
+        .agent(&agent.key)?
+        .model
+        .map(|model| model.trim().to_string())
+        .filter(|model| !model.is_empty())?;
+    let canonical = canonical_agent_model(agent);
+    (!canonical.is_empty()).then_some(canonical)
+}
+
+/// The parent session's model, with the OpenAI persistent variant stripped
+/// (upstream subagent inheritance rule).
+fn parent_subagent_model(ctx: &RunContext) -> String {
+    let raw = ctx.model.trim();
+    if raw.is_empty() {
+        return String::new();
+    }
+    let parts = crate::plugins::parse_model_ref(raw);
+    let provider = if !parts.provider_id.is_empty() {
+        parts.provider_id.clone()
+    } else if let Some(provider) = ctx
+        .config
+        .as_ref()
+        .map(|config| config.provider.trim().to_string())
+        .filter(|provider| !provider.is_empty())
+    {
+        provider
+    } else {
+        ctx.provider.config().mode.clone()
+    };
+    let mut model = if provider.is_empty() {
+        parts.id
+    } else {
+        format!("{provider}/{}", parts.id)
+    };
+    if let Some(variant) = parts.variant
+        && !(provider == "openai" && variant == "persistent")
+    {
+        model.push('#');
+        model.push_str(&variant);
+    }
+    model
+}
+
+/// Stark built-ins are tier-based and lack upstream's `mode` field. Treat
+/// delegatable agents plus the read-only `explore` specialist as subagent
+/// targets; non-delegatable primary agents (orchestrator/devops) refuse.
+pub(crate) fn subagent_primary(agent: &stark_config::EffectiveAgent) -> bool {
+    !agent.delegatable && !agent.key.eq_ignore_ascii_case("explore")
+}
+
+fn resolve_subagent_agent(
+    ctx: &RunContext,
+    requested: &str,
+) -> Result<stark_config::EffectiveAgent, String> {
+    if requested.trim().is_empty() {
+        return Err("agent is required".to_string());
+    }
+    let registry = crate::AgentRegistry::open(ctx.store.harness_root());
+    let agent = registry
+        .get(requested.trim())
+        .cloned()
+        .or_else(|| {
+            registry
+                .list()
+                .iter()
+                .find(|agent| agent.display.eq_ignore_ascii_case(requested.trim()))
+                .cloned()
+        })
+        .ok_or_else(|| format!("Unknown agent: {requested}"))?;
+    if subagent_primary(&agent) {
+        return Err(format!("Agent {requested} cannot run as a subagent"));
+    }
+    Ok(agent)
+}
+
+async fn assert_subagent_permission(
+    ctx: &RunContext,
+    agent: &stark_config::EffectiveAgent,
+) -> Result<(), String> {
+    let Some(asker) = &ctx.permission_asker else {
+        return Ok(());
+    };
+    let input = stark_tools::PermissionAskInput {
+        id: None,
+        session_id: ctx.chat_id.clone(),
+        agent: Some(ctx.scope.clone()),
+        action: "subagent".to_string(),
+        resources: vec![agent.key.clone()],
+        save: Some(vec![agent.key.clone()]),
+        metadata: None,
+        source: match (&ctx.message_id, &ctx.tool_call_id) {
+            (Some(message_id), Some(tool_call_id)) => Some(json!({
+                "type": "tool",
+                "messageID": message_id,
+                "id": tool_call_id,
+            })),
+            _ => None,
+        },
+        unattended: None,
+    };
+    let result = if stark_policy::auto_approve(ctx.store.harness_root()) {
+        asker.assert_not_denied(input).await
+    } else {
+        asker.assert_permission(input, ctx.cancel.clone()).await
+    };
+    result.map_err(|error| match error {
+        stark_tools::PermissionAskError::Corrected(feedback) => feedback,
+        _ => format!("Subagent denied: {}", agent.key),
+    })
+}
+
+async fn subagent_access(
+    ctx: &RunContext,
+    agent: &stark_config::EffectiveAgent,
+) -> crate::FileAccess {
+    let mut access = crate::agent_access_for(agent, ctx.depth + 1, false);
+    if ctx.file_access.is_read_only() {
+        access = crate::FileAccess::Read;
+    }
+    access
+}
+
+fn subagent_path(current: &AgentRecord, agent_key: &str, description: &str) -> String {
+    let short = &uuid::Uuid::new_v4().simple().to_string()[..8];
+    let label = if description.trim().is_empty() {
+        crate::safe_agent_name(agent_key)
+    } else {
+        crate::safe_agent_name(description)
+    };
+    format!("{}/sub:{}-{}", current.path, label, short)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn ensure_child_record(
+    ctx: &RunContext,
+    store: &AgentStore,
+    current: &AgentRecord,
+    chat: &Value,
+    session_id: &str,
+    agent: &stark_config::EffectiveAgent,
+    description: &str,
+    model: &str,
+) -> Result<AgentRecord, String> {
+    if let Some(record) = store
+        .by_chat(session_id)
+        .await
+        .map_err(|error| error.to_string())?
+    {
+        store
+            .set_identity(
+                &record.id,
+                SUBAGENT_TOOL_KIND,
+                &agent.key,
+                &agent.display,
+                description,
+                model,
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        return store
+            .get(&record.id)
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| format!("unknown subagent {}", record.id));
+    }
+    let path = subagent_path(current, &agent.key, description);
+    let workspace_id = chat
+        .get("workspaceId")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or(&ctx.workspace_id);
+    let record = store
+        .create_agent(
+            SUBAGENT_TOOL_KIND,
+            &path,
+            Some(&current.id),
+            session_id,
+            workspace_id,
+            &agent.key,
+            &agent.display,
+            description,
+            model,
+            current.depth + 1,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    let access = subagent_access(ctx, agent).await;
+    let _ = store.set_access(&record.id, access.as_str()).await;
+    Ok(record)
+}
+
+/// Upstream `subagent` tool (`tool/plugin/subagent.ts`): spawns or continues
+/// a child session represented by a durable Stark agent record and returns
+/// the background handle immediately.
+pub(crate) async fn subagent_tool(ctx: &RunContext, args: &Value) -> ToolOutcome {
+    match subagent_tool_inner(ctx, args).await {
+        Ok((child_chat_id, body)) => {
+            if let (Some(message_id), Some(tool_call_id)) = (&ctx.message_id, &ctx.tool_call_id) {
+                ctx.emit(
+                    "session.tool.progress",
+                    json!({
+                        "sessionID": ctx.chat_id,
+                        "assistantMessageID": message_id,
+                        "id": tool_call_id,
+                        "name": "subagent",
+                        "metadata": {"sessionID": &child_chat_id, "status": "running"},
+                    }),
+                );
+            }
+            ToolOutcome::ok(body).with_metadata(json!({
+                "sessionID": child_chat_id,
+                "status": "running",
+            }))
+        }
+        Err(error) => ToolOutcome::err(error),
+    }
+}
+
+async fn subagent_tool_inner(ctx: &RunContext, args: &Value) -> Result<(String, String), String> {
+    let agent_input = args
+        .get("agent")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let description = args
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let prompt = args
+        .get("prompt")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if agent_input.trim().is_empty() {
+        return Err("agent is required".to_string());
+    }
+    if args.get("description").and_then(Value::as_str).is_none() {
+        return Err("description is required".to_string());
+    }
+    if args.get("prompt").and_then(Value::as_str).is_none() {
+        return Err("prompt is required".to_string());
+    }
+    let depth_limit = subagent_depth_limit(ctx);
+    if ctx.depth as i64 >= depth_limit {
+        return Err(format!(
+            "Subagent depth limit reached ({depth_limit}). Increase \"experimental.subagent_depth\" to allow nested subagents."
+        ));
+    }
+    let agent = resolve_subagent_agent(ctx, agent_input)?;
+    assert_subagent_permission(ctx, &agent).await?;
+    let session_id = args
+        .get("sessionID")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string);
+
+    let store = store(ctx).await?;
+    let current = current(ctx, &store).await?;
+    let existing = match session_id.as_deref() {
+        Some(session_id) => {
+            let chat = ctx
+                .store
+                .get_chat(session_id)
+                .await
+                .ok()
+                .flatten()
+                .ok_or_else(|| format!("Subagent session not found: {session_id}"))?;
+            let parent = chat
+                .get("parentChatId")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if parent != ctx.chat_id {
+                return Err(format!(
+                    "Session {session_id} is not a child of the current session"
+                ));
+            }
+            Some(chat)
+        }
+        None => None,
+    };
+    let override_model = args
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .map(|model| {
+            stark_config::ConfigStore::open(ctx.store.harness_root())
+                .providers()
+                .resolve_model_ref(model)
+        })
+        .transpose()?;
+
+    let job_description = description.clone();
+    let child_chat_id = if let Some(chat) = existing {
+        let session_id = session_id.as_deref().unwrap_or_default().to_string();
+        let existing_record = store
+            .by_chat(&session_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        let existing_scope = existing_record
+            .as_ref()
+            .map(|record| record.scope.clone())
+            .or_else(|| {
+                chat.get("agentKey")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .unwrap_or_default();
+        let switched = !existing_scope.eq_ignore_ascii_case(&agent.key);
+        let switch_model = override_model.clone().or_else(|| {
+            switched
+                .then(|| configured_agent_model(ctx, &agent))
+                .flatten()
+        });
+        let existing_model = chat
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| existing_record.as_ref().map(|record| record.model.clone()))
+            .filter(|model| !model.trim().is_empty())
+            .unwrap_or_else(|| {
+                if switched {
+                    canonical_agent_model(&agent)
+                } else {
+                    parent_subagent_model(ctx)
+                }
+            });
+        let model = switch_model.clone().unwrap_or(existing_model);
+        if switched {
+            let hash =
+                (!agent.definition_hash.is_empty()).then_some(agent.definition_hash.as_str());
+            ctx.store
+                .set_chat_agent_with_hash(&session_id, &agent.key, hash)
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+        if switch_model.is_some() {
+            ctx.store
+                .set_chat_model(&session_id, &model)
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+        let record = ensure_child_record(
+            ctx,
+            &store,
+            &current,
+            &chat,
+            &session_id,
+            &agent,
+            &description,
+            &model,
+        )
+        .await?;
+        let live = crate::child_run_handle(&session_id);
+        if let Some(handle) = live {
+            let input_id = format!("sub-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+            let inserted = ctx
+                .store
+                .admit_input(
+                    &session_id,
+                    &input_id,
+                    "prompt",
+                    "steer",
+                    prompt,
+                    &json!({}),
+                    None,
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+            let input = stark_contract::RunInput {
+                id: input_id.clone(),
+                text: prompt.to_string(),
+                images: Vec::new(),
+            };
+            handle.steering.lock().unwrap().push_back(input);
+            if inserted {
+                let _ = handle.tx.send(stark_contract::ServerEvent::new(
+                    "session.inbox.enqueued",
+                    json!({
+                        "sessionID": session_id,
+                        "inboxID": input_id,
+                        "item": {
+                            "type": "user",
+                            "payload": {"text": prompt},
+                            "delivery": "steer",
+                        },
+                    }),
+                ));
+            }
+            session_id
+        } else {
+            register_subagent_job(ctx, &session_id, &agent.display, &job_description);
+            let _ = store.reopen(&record.id).await;
+            store
+                .enqueue(
+                    Some(&current.id),
+                    &record.id,
+                    "followup",
+                    prompt,
+                    "trigger",
+                    json!({"description": &description, "agent": &agent.display}),
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+            store
+                .wake(&record.id)
+                .await
+                .map_err(|error| error.to_string())?;
+            session_id
+        }
+    } else {
+        let model = override_model
+            .clone()
+            .or_else(|| configured_agent_model(ctx, &agent))
+            .unwrap_or_else(|| parent_subagent_model(ctx));
+        let workspace_path = ctx.workspace.to_string_lossy().to_string();
+        let chat = ctx
+            .store
+            .create_child_chat(
+                &ctx.workspace_id,
+                &workspace_path,
+                &description,
+                &model,
+                &ctx.chat_id,
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        let child_chat_id = chat
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let hash = (!agent.definition_hash.is_empty()).then_some(agent.definition_hash.as_str());
+        ctx.store
+            .set_chat_agent_with_hash(&child_chat_id, &agent.key, hash)
+            .await
+            .map_err(|error| error.to_string())?;
+        let record = ensure_child_record(
+            ctx,
+            &store,
+            &current,
+            &chat,
+            &child_chat_id,
+            &agent,
+            &description,
+            &model,
+        )
+        .await?;
+        register_subagent_job(ctx, &child_chat_id, &agent.display, &job_description);
+        let body = format!("{SUBAGENT_PROMPT_PREFIX}{prompt}");
+        store
+            .enqueue(
+                Some(&current.id),
+                &record.id,
+                "spawn",
+                &body,
+                "trigger",
+                json!({"description": &description, "agent": &agent.display}),
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        store
+            .wake(&record.id)
+            .await
+            .map_err(|error| error.to_string())?;
+        child_chat_id
+    };
+    let options = stark_contract::model_tool::SurfaceOptions::current();
+    let body = stark_contract::model_tool::subagent_background_result(
+        &child_chat_id,
+        options.wait_offered,
+        crate::subagent_join_enabled(),
+    );
+    Ok((child_chat_id, body))
+}
+
+fn register_subagent_job(
+    ctx: &RunContext,
+    child_chat_id: &str,
+    agent_name: &str,
+    description: &str,
+) {
+    let registry = stark_tools::job_registry::JobRegistry::for_root(ctx.store.harness_root());
+    let mut info = stark_tools::job_registry::JobInfo::new(
+        child_chat_id.to_string(),
+        stark_tools::job_registry::JobKind::Subagent,
+        ctx.chat_id.clone(),
+    );
+    info.title = Some(description.to_string());
+    info.child_session_id = Some(child_chat_id.to_string());
+    info.agent = Some(agent_name.to_string());
+    info.description = Some(description.to_string());
+    registry.register(info);
+}
+
 pub async fn handle(ctx: &RunContext, name: &str, args: &Value) -> ToolOutcome {
+    if name == "subagent" || (name == "spawn_agent" && is_subagent_tool_args(args)) {
+        return subagent_tool(ctx, args).await;
+    }
     let result = match name {
         "spawn_agent" => spawn_agent(ctx, args).await,
         "message_agent" => message_agent(ctx, args).await,
@@ -2193,5 +2732,452 @@ mod tests {
         let _ = shells
             .finish("sh_join_persistent", "killed", None, None, None, 3)
             .await;
+    }
+
+    fn write_subagent_providers(dir: &std::path::Path) {
+        let config_dir = dir.join(".deep_agents").join("config");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::write(
+            config_dir.join("providers.json"),
+            json!({
+                "version": 1,
+                "active": "test",
+                "providers": {
+                    "test": {
+                        "kind": "openai-compatible",
+                        "label": "Test",
+                        "base_url": "http://127.0.0.1:9/v1",
+                        "key_env": "STARK_TEST_SUBAGENT_KEY",
+                        "default_model": "parent",
+                        "models": {
+                            "parent": {"id": "parent", "label": "Parent"},
+                            "child": {"id": "child", "label": "Child"},
+                            "override": {
+                                "id": "override",
+                                "label": "Override",
+                                "variants": [{"id": "fast"}]
+                            },
+                            "plain": {"id": "plain", "label": "Plain"},
+                            "painter": {"id": "painter", "label": "Painter", "type": "image"},
+                            "classifier": {"id": "classifier", "label": "Classifier", "type": "decision"}
+                        }
+                    }
+                },
+                "matrix": {
+                    "test": {
+                        "orchestrator": {"model": "parent", "thinking": "none"},
+                        "workspace": {"model": "parent", "thinking": "none"},
+                        "specialist": {"model": "parent", "thinking": "none"}
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    async fn subagent_context(dir: &std::path::Path) -> RunContext {
+        write_subagent_providers(dir);
+        let mut ctx = context(dir).await;
+        ctx.model = "test/parent".to_string();
+        ctx.config = Some(Arc::new(
+            crate::AgentRegistry::open(dir)
+                .get("developer")
+                .cloned()
+                .expect("developer builtin"),
+        ));
+        ctx
+    }
+
+    #[tokio::test]
+    async fn subagent_tool_spawns_child_and_returns_background_handle() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = subagent_context(dir.path()).await;
+        let out = subagent_tool(
+            &ctx,
+            &json!({
+                "agent": "general",
+                "description": "review",
+                "prompt": "review this",
+                "model": "",
+                "sessionID": ""
+            }),
+        )
+        .await;
+        assert!(!out.is_error, "{}", out.content);
+        let child_id = out.metadata.as_ref().unwrap()["sessionID"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            out.metadata,
+            Some(json!({"sessionID": child_id, "status": "running"}))
+        );
+        assert!(
+            out.content.contains(&format!(
+                "The subagent is working in the background (sessionID: {child_id})."
+            )),
+            "{}",
+            out.content
+        );
+        assert!(
+            out.content
+                .contains("call subagent again with this sessionID")
+        );
+
+        let chat = ctx.store.get_chat(&child_id).await.unwrap().unwrap();
+        assert_eq!(chat["parentChatId"], json!("parent-chat"));
+        assert_eq!(chat["title"], json!("review"));
+        assert_eq!(chat["agentKey"], json!("general"));
+        assert_eq!(chat["model"], json!("test/parent"));
+
+        let store = AgentStore::open(dir.path()).await.unwrap();
+        let record = store.by_chat(&child_id).await.unwrap().unwrap();
+        assert_eq!(record.kind, SUBAGENT_TOOL_KIND);
+        assert_eq!(record.scope, "general");
+        assert_eq!(record.role, "General");
+        assert_eq!(record.nickname, "review");
+        assert_eq!(record.model, "test/parent");
+        assert_eq!(record.depth, 1);
+        assert_eq!(record.status, "queued");
+        let messages = store.messages(&record.id).await.unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["kind"], json!("spawn"));
+        assert_eq!(
+            messages[0]["body"],
+            json!("You are a subagent spawned by another session.\nreview this")
+        );
+        let job = stark_tools::job_registry::JobRegistry::for_root(dir.path())
+            .get(&child_id)
+            .expect("subagent job row");
+        assert_eq!(job.kind, stark_tools::job_registry::JobKind::Subagent);
+        assert_eq!(job.child_session_id.as_deref(), Some(child_id.as_str()));
+        assert_eq!(job.description.as_deref(), Some("review"));
+        assert_eq!(job.agent.as_deref(), Some("General"));
+
+        // The explore specialist remains a valid subagent target.
+        let explored = subagent_tool(
+            &ctx,
+            &json!({
+                "agent": "explore",
+                "description": "map repo",
+                "prompt": "look around"
+            }),
+        )
+        .await;
+        assert!(!explored.is_error, "{}", explored.content);
+        let explored_id = explored.metadata.as_ref().unwrap()["sessionID"]
+            .as_str()
+            .unwrap();
+        let explored_record = store.by_chat(explored_id).await.unwrap().unwrap();
+        assert_eq!(explored_record.scope, "explore");
+        assert_eq!(explored_record.access, "read");
+    }
+
+    #[tokio::test]
+    async fn subagent_tool_continues_switches_and_validates_existing_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = subagent_context(dir.path()).await;
+        let first = subagent_tool(
+            &ctx,
+            &json!({
+                "agent": "general",
+                "description": "review",
+                "prompt": "review this"
+            }),
+        )
+        .await;
+        assert!(!first.is_error, "{}", first.content);
+        let child_id = first.metadata.as_ref().unwrap()["sessionID"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Follow-up with an agent switch keeps the child model (the switched
+        // agent has no explicit model) and updates the report identity.
+        let second = subagent_tool(
+            &ctx,
+            &json!({
+                "agent": "explore",
+                "description": "follow up",
+                "prompt": "continue this",
+                "sessionID": child_id
+            }),
+        )
+        .await;
+        assert!(!second.is_error, "{}", second.content);
+        assert_eq!(
+            second.metadata.as_ref().unwrap()["sessionID"],
+            json!(child_id)
+        );
+        let store = AgentStore::open(dir.path()).await.unwrap();
+        let record = store.by_chat(&child_id).await.unwrap().unwrap();
+        assert_eq!(record.scope, "explore");
+        assert_eq!(record.role, "Explore");
+        assert_eq!(record.nickname, "follow up");
+        assert_eq!(record.model, "test/parent");
+        let chat = ctx.store.get_chat(&child_id).await.unwrap().unwrap();
+        assert_eq!(chat["agentKey"], json!("explore"));
+        assert_eq!(chat["model"], json!("test/parent"));
+        assert_eq!(chat["title"], json!("review"));
+        let bodies: Vec<String> = store
+            .messages(&record.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|message| message["body"].as_str().map(str::to_string))
+            .collect();
+        assert_eq!(
+            bodies,
+            vec![
+                "You are a subagent spawned by another session.\nreview this",
+                "continue this"
+            ]
+        );
+
+        // Explicit model override switches model on the existing child.
+        let third = subagent_tool(
+            &ctx,
+            &json!({
+                "agent": "explore",
+                "description": "follow up",
+                "prompt": "again",
+                "sessionID": child_id,
+                "model": "test/override#fast"
+            }),
+        )
+        .await;
+        assert!(!third.is_error, "{}", third.content);
+        let record = store.by_chat(&child_id).await.unwrap().unwrap();
+        assert_eq!(record.model, "test/override#fast");
+        let chat = ctx.store.get_chat(&child_id).await.unwrap().unwrap();
+        assert_eq!(chat["model"], json!("test/override#fast"));
+
+        // New child with explicit override and configured agent model.
+        let explicit = subagent_tool(
+            &ctx,
+            &json!({
+                "agent": "general",
+                "description": "explicit",
+                "prompt": "work",
+                "model": "test/override#fast"
+            }),
+        )
+        .await;
+        assert!(!explicit.is_error, "{}", explicit.content);
+        let explicit_id = explicit.metadata.as_ref().unwrap()["sessionID"]
+            .as_str()
+            .unwrap();
+        let explicit_chat = ctx.store.get_chat(explicit_id).await.unwrap().unwrap();
+        assert_eq!(explicit_chat["model"], json!("test/override#fast"));
+
+        let missing = stark_store::ChatStore::open(dir.path())
+            .await
+            .unwrap()
+            .get_chat("del-missing")
+            .await
+            .unwrap();
+        assert!(missing.is_none());
+        let not_found = subagent_tool(
+            &ctx,
+            &json!({
+                "agent": "general",
+                "description": "x",
+                "prompt": "y",
+                "sessionID": "del-missing"
+            }),
+        )
+        .await;
+        assert!(not_found.is_error);
+        assert_eq!(not_found.content, "Subagent session not found: del-missing");
+
+        let unrelated_chat = ctx
+            .store
+            .create_child_chat(
+                "ws-other",
+                &dir.path().to_string_lossy(),
+                "other",
+                "test/parent",
+                "other-parent",
+            )
+            .await
+            .unwrap();
+        let unrelated_id = unrelated_chat["id"].as_str().unwrap();
+        let unrelated = subagent_tool(
+            &ctx,
+            &json!({
+                "agent": "general",
+                "description": "x",
+                "prompt": "y",
+                "sessionID": unrelated_id
+            }),
+        )
+        .await;
+        assert!(unrelated.is_error);
+        assert_eq!(
+            unrelated.content,
+            format!("Session {unrelated_id} is not a child of the current session")
+        );
+    }
+
+    #[tokio::test]
+    async fn subagent_tool_steers_a_running_child_and_keeps_inbox_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = subagent_context(dir.path()).await;
+        let first = subagent_tool(
+            &ctx,
+            &json!({
+                "agent": "general",
+                "description": "review",
+                "prompt": "review this"
+            }),
+        )
+        .await;
+        assert!(!first.is_error, "{}", first.content);
+        let child_id = first.metadata.as_ref().unwrap()["sessionID"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let steering = Arc::new(Mutex::new(VecDeque::new()));
+        let mut child_ctx = context(dir.path()).await;
+        child_ctx.chat_id = child_id.clone();
+        child_ctx.steering = steering.clone();
+        child_ctx.depth = 1;
+        crate::register_child_run(&child_ctx);
+
+        let follow = subagent_tool(
+            &ctx,
+            &json!({
+                "agent": "general",
+                "description": "follow up",
+                "prompt": "continue while running",
+                "sessionID": child_id
+            }),
+        )
+        .await;
+        crate::unregister_child_run(&child_id);
+        assert!(!follow.is_error, "{}", follow.content);
+        assert_eq!(
+            follow.metadata.as_ref().unwrap()["sessionID"],
+            json!(child_id)
+        );
+        let queued: Vec<String> = steering
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|input| input.text.clone())
+            .collect();
+        assert_eq!(queued, vec!["continue while running"]);
+        let inputs = ctx.store.list_inputs(&child_id).await.unwrap();
+        assert_eq!(inputs.len(), 1);
+        assert_eq!(inputs[0].kind, "prompt");
+        assert_eq!(inputs[0].delivery, "steer");
+        assert_eq!(inputs[0].body, "continue while running");
+        let store = AgentStore::open(dir.path()).await.unwrap();
+        let record = store.by_chat(&child_id).await.unwrap().unwrap();
+        let bodies: Vec<String> = store
+            .messages(&record.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|message| message["body"].as_str().map(str::to_string))
+            .collect();
+        assert_eq!(
+            bodies,
+            vec!["You are a subagent spawned by another session.\nreview this"],
+            "a live follow-up steers the run instead of queueing a mailbox row"
+        );
+    }
+
+    #[tokio::test]
+    async fn subagent_tool_rejects_depths_agents_and_models_like_upstream() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = subagent_context(dir.path()).await;
+
+        let primary = subagent_tool(
+            &ctx,
+            &json!({
+                "agent": "orchestrator",
+                "description": "x",
+                "prompt": "y"
+            }),
+        )
+        .await;
+        assert!(primary.is_error);
+        assert_eq!(
+            primary.content,
+            "Agent orchestrator cannot run as a subagent"
+        );
+
+        let unknown = subagent_tool(
+            &ctx,
+            &json!({
+                "agent": "nope",
+                "description": "x",
+                "prompt": "y"
+            }),
+        )
+        .await;
+        assert!(unknown.is_error);
+        assert_eq!(unknown.content, "Unknown agent: nope");
+
+        let failures = [
+            (
+                "not-a-ref",
+                "Invalid model \"not-a-ref\". Use \"providerID/modelID\" or \"providerID/modelID#variant\".",
+            ),
+            (
+                "test/missing",
+                "Model \"test/missing\" is not available. Use the models tool to see what is available.",
+            ),
+            (
+                "test/override#slow",
+                "Variant \"slow\" is not available for \"test/override\". Available: fast.",
+            ),
+            (
+                "test/plain#high",
+                "Model \"test/plain\" has no variants. Omit the variant.",
+            ),
+            (
+                "test/painter",
+                "Model \"test/painter\" is an image model; subagents need a chat model. Use the models tool to find one.",
+            ),
+            (
+                "test/classifier",
+                "Model \"test/classifier\" is a decision model; subagents need a chat model. Use the models tool to find one.",
+            ),
+        ];
+        for (model, expected) in failures {
+            let out = subagent_tool(
+                &ctx,
+                &json!({
+                    "agent": "general",
+                    "description": "x",
+                    "prompt": "y",
+                    "model": model
+                }),
+            )
+            .await;
+            assert!(out.is_error, "{model} should fail");
+            assert_eq!(out.content, expected, "{model}");
+        }
+
+        let mut deep = ctx;
+        deep.depth = 2;
+        let limited = subagent_tool(
+            &deep,
+            &json!({
+                "agent": "general",
+                "description": "x",
+                "prompt": "y"
+            }),
+        )
+        .await;
+        assert!(limited.is_error);
+        assert_eq!(
+            limited.content,
+            "Subagent depth limit reached (2). Increase \"experimental.subagent_depth\" to allow nested subagents."
+        );
     }
 }

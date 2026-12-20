@@ -261,6 +261,18 @@ Dispatch passes through the policy and plan guards, the question broker, the
 process manager, and MCP routing. Tool output is bounded before it reaches the
 model.
 
+The developer scope's internal `spawn_agent` contract key projects to
+upstream's `subagent` tool: upstream schema/description plus the sorted
+"Available subagents" description hook. `subagent` calls validate depth,
+agent mode, permissions, and `providerID/modelID[#variant]` chat-model refs,
+create or continue a durable child record, return upstream's running
+background handle, and steer follow-ups into a live child's inbox/run loop.
+Child completion reports through upstream `SubagentCompletion` as a synthetic
+parent inbox notice (`<background-result kind="subagent" sessionID=...
+state=... description=...>` with `{source:"subagent", childID, agent, state}`
+metadata), while legacy `spawn_agent`/Codex multi-agent children keep their
+`[AGENT RESULT]` mailbox rows.
+
 ### Agent registry
 
 `stark-core/src/agent_registry.rs` is the runtime source of truth. It merges

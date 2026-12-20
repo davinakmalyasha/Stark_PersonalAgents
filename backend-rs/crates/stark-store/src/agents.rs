@@ -432,6 +432,32 @@ impl AgentStore {
         Ok(())
     }
 
+    /// Update the identity a child task reports under (agent switch and
+    /// latest description/model on continuation).
+    pub async fn set_identity(
+        &self,
+        id: &str,
+        kind: &str,
+        scope: &str,
+        role: &str,
+        nickname: &str,
+        model: &str,
+    ) -> Result<(), StoreError> {
+        sqlx::query(
+            "UPDATE agents SET kind = ?, scope = ?, role = ?, nickname = ?, model = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(kind)
+        .bind(scope)
+        .bind(role)
+        .bind(nickname)
+        .bind(model)
+        .bind(now())
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     pub async fn set_usage(&self, id: &str, usage: &Value) -> Result<(), StoreError> {
         sqlx::query("UPDATE agents SET usage_json = ?, updated_at = ? WHERE id = ?")
             .bind(usage.to_string())

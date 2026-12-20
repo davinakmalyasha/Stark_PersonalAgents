@@ -8,11 +8,14 @@
     "packages/schema/src/{question,generate,shell-persistent,schema}.ts",
     "packages/core/test/artifact.test.ts",
     "packages/core/test/tool-registry.test.ts",
-    "packages/core/test/tool-model-policy.test.ts"
+    "packages/core/test/tool-model-policy.test.ts",
+    "packages/core/test/tool-subagent.test.ts",
+    "packages/core/test/subagent-completion.test.ts"
   ],
   "effective_names": {
     "ask_user_question": "question",
     "apply_patch": "patch",
+    "spawn_agent": "subagent",
     "artifact_create": "opencode_artifact_create",
     "artifact_read": "opencode_artifact_read",
     "artifact_update": "opencode_artifact_update",
